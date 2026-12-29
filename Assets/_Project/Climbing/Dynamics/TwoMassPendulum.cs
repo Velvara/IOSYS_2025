@@ -10,7 +10,7 @@ namespace Game.Climbing
     /// the mass positions to drive the hips/chest bones.
     ///
     /// Chain, from the grab point downward:  Anchor (hands) → UpperMass (≈ chest) → LowerMass (≈ hips).
-    /// Plain class, stepped from the controller's FixedUpdate (like PlayerMotor / OscillatorBank).
+    /// Plain class, stepped from the controller's FixedUpdate (like PlayerMotor).
     /// </summary>
     public class TwoMassPendulum
     {

@@ -52,7 +52,7 @@ namespace Game.Climbing
         }
 
         private struct EdgeRec { public int va, vb, f0, f1; }
-        private struct WorldHold { public Vector3 pos, outward, up; }
+        private struct WorldHold { public Vector3 pos, outward, up, normal; }
 
         /// <summary>
         /// Parses <paramref name="bakeMesh"/> into holds expressed in <paramref name="surfaceSpace"/>'s
@@ -164,7 +164,7 @@ namespace Game.Climbing
                 float len = Vector3.Distance(pa, pb);
                 int n = Mathf.Max(1, Mathf.RoundToInt(len / minDist));
                 for (int i = 0; i < n; i++)
-                    candidates.Add(new WorldHold { pos = Vector3.Lerp(pa, pb, (i + 0.5f) / n), outward = outward, up = Vector3.up });
+                    candidates.Add(new WorldHold { pos = Vector3.Lerp(pa, pb, (i + 0.5f) / n), outward = outward, up = Vector3.up, normal = wallN });
             }
 
             // Outward reference = the mesh's dominant (area-weighted) facing, so front-facing ledges are
@@ -200,6 +200,7 @@ namespace Game.Climbing
                 {
                     LocalPosition = surfaceSpace.InverseTransformPoint(wh.pos),
                     LocalRotation = invSurf * worldRot,
+                    LocalNormal = invSurf * wh.normal,
                     RiskValue = 0f,   // unused — slip risk lives in the per-instance paint (ClimbRiskClass)
                     IconId = 0
                 });

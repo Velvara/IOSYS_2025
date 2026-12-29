@@ -17,8 +17,9 @@ namespace Game.Climbing
     /// per-limb attach (AttachAfterSlide — same dormant hang, move/Jump wake it). Use BEFORE the
     /// prompt, missing the window, or sliding the full distance = FALL, carrying the slip speed and
     /// arming slipReattachCooldown (longer than the normal regrab cooldown — the exposed "time of
-    /// reattach"). Losing the wall or running out of holds falls too; sliding into the ground just
-    /// lands. Free-hang steps also roll, but with no wall below the fall is immediate (no QTE).
+    /// reattach"). Losing the wall or running out of holds falls too; sliding into the ground
+    /// lands (or tumbles, above slideRagdollSpeed). Free-hang steps also roll, but with no wall below
+    /// the fall is immediate (no QTE).
     /// </summary>
     public partial class ClimbController
     {
@@ -27,13 +28,13 @@ namespace Game.Climbing
         /// <summary>Called by TryStepHand/TryStepHandArc after a target hold is found, before the
         /// step starts: rolls against the RELEASED hold's risk. True = the roll failed and the slip
         /// (or immediate free-hang fall) has taken over — the caller must not start the step.</summary>
-        private bool TrySlipOnStep(bool rightHand, Vector3 handPos)
+        private bool TrySlipOnStep(bool rightHand)
         {
-            if (!enableSlip || _slipping || _sliding || _releasing || _climbJumping) return false;
+            if (!enableSlip || _phase != Phase.Climbing) return false;
             if (_currentSurface == null || _currentSurface.Type != ClimbType.Free) return false;
             if (!(rightHand ? _rHandAttached : _lHandAttached)) return false;   // a loose (post-slide) hand isn't ON a hold yet
 
-            float risk = ReleasedHoldRisk(handPos);
+            float risk = ReleasedHoldRisk(rightHand ? _rhHold : _lhHold);
             if (risk <= 0f || Random.value >= risk) return false;
 
             if (logClimbEvents)
@@ -43,30 +44,16 @@ namespace Game.Climbing
             return true;
         }
 
-        /// <summary>Risk (0..1) of the hold nearest the released hand — that IS the hold being left
-        /// (hands sit on holds). No hold within reach of the hand = unpainted fallback risk.</summary>
-        private float ReleasedHoldRisk(Vector3 handPos)
-        {
-            var s = _currentSurface;
-            if (s == null || !s.HoldsReady) return 0f;
-
-            Transform st = s.transform;
-            var holds = s.Holds;
-            int idx = -1;
-            float best = 0.35f * 0.35f;   // the hand's hold is at the effector — anything farther isn't it
-            for (int i = 0; i < holds.Count; i++)
-            {
-                float d = (st.TransformPoint(holds[i].LocalPosition) - handPos).sqrMagnitude;
-                if (d < best) { best = d; idx = i; }
-            }
-            return idx >= 0 ? s.Risk01(idx) : ClimbRiskSettings.Instance.Risk01(ClimbRiskClass.Black);
-        }
+        /// <summary>Slip chance (0..1) of the hold being left. A hand posed off any hold counts as unpainted.</summary>
+        private float ReleasedHoldRisk(int hold) => hold >= 0
+            ? _currentSurface.Risk01(hold)
+            : ClimbRiskSettings.Instance.Risk01(ClimbRiskClass.Black);
 
         // ------------------------------------------------------------------ the slide + QTE
 
         private void BeginSlip()
         {
-            _slipping = true;
+            SetPhase(Phase.Slipping);
             _slipElapsed = 0f;
             _slipDistSoFar = 0f;
             _slipPromptShown = false;
@@ -94,7 +81,6 @@ namespace Game.Climbing
             _enterLayerFloor = 1f;
             _attachOffsetHold = false;   // any live slide-attach pin dies — the body is moving again
             _attachOffsetT = 1f;
-            _handsPending = false;
 
             StartSlideParticles();
         }
@@ -127,39 +113,26 @@ namespace Game.Climbing
             float delta = Mathf.Min(slipSpeed * dt, slipMaxDistance - _slipDistSoFar);
             Vector3 slideDir = Vector3.ProjectOnPlane(Vector3.down, _slideWallNormal);
             slideDir = slideDir.sqrMagnitude > 1e-4f ? slideDir.normalized : Vector3.down;
-            Vector3 pos = transform.position + slideDir * delta;
+            Vector3 previous = transform.position;
+            Vector3 pos = previous + slideDir * delta;
 
-            Vector3 chest = pos + Vector3.up * detectHeightOffset;
-            if (Physics.Raycast(chest + _slideWallNormal * 0.3f, -_slideWallNormal, out RaycastHit hit,
-                                slideWallProbe + 0.3f, SlideProbeMask(), QueryTriggerInteraction.Ignore))
-            {
-                _slideWallNormal = hit.normal;
-                pos = hit.point + hit.normal * rootForwardOffset - Vector3.up * detectHeightOffset;
-            }
-            else
+            if (FollowSlideWall(ref pos) == WallProbe.Lost)
             {
                 EndSlipToFall("wall lost");   // slid past the surface's lower edge / an overhang lip
                 return;
             }
 
-            if (!AnyHoldWithin(pos + Vector3.up * detectHeightOffset, slideHoldRadius))
+            _slipDistSoFar += delta;
+            if (PlaceBody(previous, pos, MoveStepUp))
             {
-                EndSlipToFall("holds ran out");
+                LandFromSlide(slipSpeed);     // same ground rule as the entry slide
                 return;
             }
-
-            transform.position = pos;
             FaceSlideWall();
-            _slipDistSoFar += delta;
 
-            // Slid into the ground → just land (no fall, no cooldown — mirrors the entry slide).
-            if (Physics.Raycast(transform.position + Vector3.up * 0.1f, Vector3.down,
-                                reachBottomDistance + 0.1f, mantleSurfaceMask, QueryTriggerInteraction.Ignore))
+            if (!AnyHoldWithin(transform.position + Vector3.up * detectHeightOffset, slideHoldRadius))
             {
-                if (logClimbEvents) Debug.Log("[ClimbController] Slip reached the ground — stepping off.");
-                _motor?.SetVerticalVelocity(0f);
-                StopSlideParticles();
-                FinishRelease(ClimbEndKind.Landed);
+                EndSlipToFall("holds ran out");
                 return;
             }
 
@@ -189,12 +162,10 @@ namespace Game.Climbing
         {
             if (logClimbEvents)
                 Debug.Log($"[ClimbController] Slip recovery at {_slipDistSoFar:0.00} m — back in control.");
-            HideSlipPrompt();
-            _slipping = false;
             _slideDistSoFar = _slipDistSoFar;   // the shared attach/fall paths read the slide fields
             _slideSpeed = slipSpeed;            // carried by EndSlideToFall if the attach finds no hold
             AttachAfterSlide();
-            if (!_isClimbing)                   // the stop point had no hold — that recovery IS a slip fall
+            if (!IsClimbing)                   // the stop point had no hold — that recovery IS a slip fall
                 _regrabCooldownTimer = slipReattachCooldown;
         }
 
@@ -203,9 +174,6 @@ namespace Game.Climbing
         private void EndSlipToFall(string reason)
         {
             if (logClimbEvents) Debug.Log($"[ClimbController] Slip → fall ({reason}).");
-            HideSlipPrompt();
-            StopSlideParticles();
-            _slipping = false;
             _motor?.SetVerticalVelocity(-slipSpeed);
             FinishRelease(ClimbEndKind.Fell);   // the grip failed — a tether catches this
 

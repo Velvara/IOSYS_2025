@@ -92,7 +92,7 @@ namespace Game.Climbing
         /// </summary>
         private void SmearFeet()
         {
-            if (!_isClimbing || !useAnimatedLegs || _rig == null || ik == null || ik.solver == null) return;
+            if (!IsClimbing || !useAnimatedLegs || _rig == null || ik == null || ik.solver == null) return;
             SmearFoot(ik.solver.leftFootEffector, -1f, ref _lFootLocked, ref _lFootLockPos, ref _lFootLockRot);
             SmearFoot(ik.solver.rightFootEffector, +1f, ref _rFootLocked, ref _rFootLockPos, ref _rFootLockRot);
         }
@@ -193,7 +193,7 @@ namespace Game.Climbing
             // the body-rotation feedback loop); staying put unless there's a real reason removes the jitter.
             int curIdx = FootHoldIndex(foot);
             bool curValid = curIdx >= 0 && FootHoldValid(curIdx, hip, handAvg, avgOut);
-            if (curValid && (HoldWorldPos(curIdx) - desired).sqrMagnitude <= footStickRadius * footStickRadius)
+            if (curValid && (_currentSurface.Grid.WorldPosition(curIdx) - desired).sqrMagnitude <= footStickRadius * footStickRadius)
             {
                 FadeFootWeight(foot, 1f, dt);   // happy where it is — no search, no step
                 return;
@@ -241,22 +241,15 @@ namespace Game.Climbing
             if (foot == ClimbEffector.LeftFoot) _lFootHoldIdx = idx; else _rFootHoldIdx = idx;
         }
 
-        private Vector3 HoldWorldPos(int idx) =>
-            _currentSurface.transform.TransformPoint(_currentSurface.Holds[idx].LocalPosition);
-
-        private Quaternion HoldWorldRot(int idx) =>
-            _currentSurface.transform.rotation * _currentSurface.Holds[idx].LocalRotation;
-
         /// <summary>A foot's current hold is still usable: in leg reach, below the hands, and on the same face.</summary>
         private bool FootHoldValid(int idx, Vector3 hip, Vector3 handAvg, Vector3 avgOut)
         {
-            if (_currentSurface == null || !_currentSurface.HoldsReady || idx >= _currentSurface.Holds.Count)
-                return false;
-            Vector3 wp = HoldWorldPos(idx);
+            HoldSpatialGrid grid = _currentSurface != null ? _currentSurface.Grid : null;
+            if (grid == null || idx >= grid.Count) return false;
+            Vector3 wp = grid.WorldPosition(idx);
             if ((wp - hip).sqrMagnitude > legReach * legReach) return false;
             if (Vector3.Dot(wp - handAvg, Vector3.up) > -footBelowHands) return false;
-            if (Vector3.Dot(HoldWorldRot(idx) * Vector3.forward, avgOut) < facingCoherence) return false;
-            return true;
+            return SameFace(grid.WorldGrip(idx), grid.WorldNormal(idx), avgOut, AvgSurfaceNormal());
         }
 
         /// <summary>
@@ -270,35 +263,32 @@ namespace Game.Climbing
             index = -1;
             pos = Vector3.zero;
             rot = Quaternion.identity;
-            var s = _currentSurface;
-            if (s == null || !s.HoldsReady) return false;
+            HoldSpatialGrid grid = _currentSurface != null ? _currentSurface.Grid : null;
+            if (grid == null) return false;
 
             Vector3 lh = _rig.GetCurrentPosition(ClimbEffector.LeftHand);
             Vector3 rh = _rig.GetCurrentPosition(ClimbEffector.RightHand);
             Vector3 of = _rig.GetCurrentPosition(other);
 
-            Transform st = s.transform;
-            var holds = s.Holds;
-            float legSqr = legReach * legReach;
+            Vector3 avgNormal = AvgSurfaceNormal();
             float clearSqr = footHoldClearance * footHoldClearance;
             float best = float.MaxValue;
 
-            for (int i = 0; i < holds.Count; i++)
+            grid.Query(hip, legReach, _nearby);   // within leg reach
+            for (int k = 0; k < _nearby.Count; k++)
             {
-                Vector3 wp = st.TransformPoint(holds[i].LocalPosition);
-
-                if ((wp - hip).sqrMagnitude > legSqr) continue;                               // within leg reach
+                int i = _nearby[k];
+                Vector3 wp = grid.WorldPosition(i);
                 if (Vector3.Dot(wp - handAvg, Vector3.up) > -footBelowHands) continue;         // below the hands
                 if (Vector3.Dot(wp - hip, bodyRight) * sideSign < -footCrossMargin) continue;  // own side (anti-cross)
                 if ((wp - lh).sqrMagnitude < clearSqr) continue;                              // clear of hands + other foot
                 if ((wp - rh).sqrMagnitude < clearSqr) continue;
                 if ((wp - of).sqrMagnitude < clearSqr) continue;
 
-                Quaternion wr = st.rotation * holds[i].LocalRotation;
-                if (Vector3.Dot(wr * Vector3.forward, avgOut) < facingCoherence) continue;     // same face
+                if (!SameFace(grid.WorldGrip(i), grid.WorldNormal(i), avgOut, avgNormal)) continue;
 
                 float d = (wp - desired).sqrMagnitude;
-                if (d < best) { best = d; index = i; pos = wp; rot = wr; }
+                if (d < best) { best = d; index = i; pos = wp; rot = grid.WorldRotation(i); }
             }
             return index >= 0;
         }

@@ -17,7 +17,7 @@ namespace Game.Climbing
     /// (ClimbController.Slip.cs, started by a hand-step grip roll, never by a grab) can drop the
     /// climber via its Use-QTE. Where the slide stops,
     /// NOTHING moves: the body pins in place, every limb stays animation-driven (IK asleep) and the
-    /// found hold is only remembered (_handsPending). The first MOVE input wakes the rig for direct
+    /// found hold is only remembered (Phase.Dormant). The first MOVE input wakes the rig for direct
     /// traversal (WakeRigForTraversal) — each hand then attaches PER-LIMB on its own first step,
     /// travelling straight from its animated pose to its own traversal hold (AttachHandIfLoose), and
     /// the feet step in from their bones; the body un-pins across the first step. JUMP instead
@@ -44,11 +44,12 @@ namespace Game.Climbing
         /// <summary>Enters the slide phase (called from Grab INSTEAD of attaching the hands).</summary>
         private void BeginEntrySlide(float distance, float entryVy)
         {
-            _sliding = true;
+            SetPhase(Phase.Sliding);
             _slideElapsed = 0f;
             _slideDistSoFar = 0f;
             _slideBasePos = 0f;
-            _slideSpeed = 0f;
+            _slideSpeed = -entryVy;
+            _slideEntrySpeed = -entryVy;
             _slideTotalDist = distance;
             _slideBraking = false;
             _slideWallNormal = _candidateRot * Vector3.forward;
@@ -56,19 +57,23 @@ namespace Game.Climbing
             _rig.SetMasterWeight(0f);
             _masterWeightTarget = 0f;   // no IK while sliding — the hands ride the (frozen) enter clip
 
-            // Snap the body onto the wall at its current height: probe from the chest toward the wall,
-            // falling back to the candidate hold when the probe misses (grabbed at max reach).
-            Vector3 chest = transform.position + Vector3.up * detectHeightOffset;
-            if (Physics.Raycast(chest + _slideWallNormal * 0.5f, -_slideWallNormal, out RaycastHit hit,
-                                slideWallProbe + 0.5f, SlideProbeMask(), QueryTriggerInteraction.Ignore))
+            // Snap the body onto the wall at its CURRENT height — the probe reaches as far as a grab can.
+            // Only when there is no wall at chest height (holds all below it) does the body drop to the
+            // hold. Either way it stops at the floor: a grab near the ground starts its slide standing.
+            Vector3 previous = transform.position;
+            Vector3 chest = previous + Vector3.up * detectHeightOffset;
+            Vector3 target;
+            if (ProbeSlideWall(chest, _slideWallNormal, 0.5f, Mathf.Max(slideWallProbe, maxReach), out RaycastHit hit) == WallProbe.Wall)
             {
                 _slideWallNormal = hit.normal;
-                transform.position = hit.point + hit.normal * rootForwardOffset - Vector3.up * detectHeightOffset;
+                target = hit.point + hit.normal * rootForwardOffset - Vector3.up * detectHeightOffset;
             }
             else
             {
-                transform.position = _candidatePos + _slideWallNormal * rootForwardOffset - Vector3.up * detectHeightOffset;
+                target = _candidatePos + _slideWallNormal * rootForwardOffset;
+                target.y = Mathf.Min(previous.y, _candidatePos.y - detectHeightOffset);
             }
+            PlaceBody(previous, target, SnapStepUp);   // the first TickSlide (this frame) handles a floor contact
             FaceSlideWall();
 
             // Pose bookkeeping: slides are wall entries (braced-flavoured); the real pose is picked at attach.
@@ -121,54 +126,64 @@ namespace Game.Climbing
             // Advance down along the wall plane, then re-stick to the wall by probe.
             Vector3 slideDir = Vector3.ProjectOnPlane(Vector3.down, _slideWallNormal);
             slideDir = slideDir.sqrMagnitude > 1e-4f ? slideDir.normalized : Vector3.down;
-            Vector3 pos = transform.position + slideDir * delta;
+            Vector3 previous = transform.position;
+            Vector3 pos = previous + slideDir * delta;
 
-            Vector3 chest = pos + Vector3.up * detectHeightOffset;
-            if (Physics.Raycast(chest + _slideWallNormal * 0.3f, -_slideWallNormal, out RaycastHit hit,
-                                slideWallProbe + 0.3f, SlideProbeMask(), QueryTriggerInteraction.Ignore))
+            if (FollowSlideWall(ref pos) == WallProbe.Lost)
             {
-                _slideWallNormal = hit.normal;
-                pos = hit.point + hit.normal * rootForwardOffset - Vector3.up * detectHeightOffset;
-            }
-            else if (AnyHoldWithin(transform.position + Vector3.up * detectHeightOffset, slideHoldRadius))
-            {
-                // ENTRY slides (jump reattach / falling grab) always end HANGING ON unless the holds
-                // themselves run out — losing the wall at an overhang lip while holds are still in
-                // reach stops the slide AT THE LIP and attaches there (the feet probe will pick free
-                // hang if there's no wall below). Only the risk SLIP (ClimbController.Slip.cs) may
-                // drop the climber off a lost wall.
-                if (logClimbEvents) Debug.Log("[ClimbController] Entry slide: wall ended — attaching at the lip.");
-                AttachAfterSlide();
+                // ENTRY slides always end HANGING ON unless the holds themselves run out — losing the wall
+                // at an overhang lip with holds still in reach attaches AT THE LIP (the feet probe picks
+                // free hang if there is no wall below). Only the risk SLIP may drop the climber there.
+                if (AnyHoldWithin(previous + Vector3.up * detectHeightOffset, slideHoldRadius))
+                {
+                    if (logClimbEvents) Debug.Log("[ClimbController] Entry slide: wall ended — attaching at the lip.");
+                    AttachAfterSlide();
+                }
+                else EndSlideToFall("wall lost with no holds left");   // slid past the surface entirely
                 return;
             }
-            else
+
+            // Touched the ground: tumble or land, by speed. A grab made right at the floor touches before
+            // the slide has any motion of its own — there the fall speed it was entered with counts.
+            if (PlaceBody(previous, pos, MoveStepUp))
             {
-                EndSlideToFall("wall lost with no holds left");   // slid past the surface entirely
+                LandFromSlide(_slideDistSoFar < 0.1f ? _slideEntrySpeed : _slideSpeed);
                 return;
             }
+            FaceSlideWall();
 
             // Past the last holds — the hands would have nothing to catch → fall.
-            if (!AnyHoldWithin(pos + Vector3.up * detectHeightOffset, slideHoldRadius))
+            if (!AnyHoldWithin(transform.position + Vector3.up * detectHeightOffset, slideHoldRadius))
             {
                 EndSlideToFall("holds ran out");
                 return;
             }
 
-            transform.position = pos;
-            FaceSlideWall();
-
-            // Slid all the way to the ground → just land (mirrors reach-bottom).
-            if (Physics.Raycast(transform.position + Vector3.up * 0.1f, Vector3.down,
-                                reachBottomDistance + 0.1f, mantleSurfaceMask, QueryTriggerInteraction.Ignore))
-            {
-                if (logClimbEvents) Debug.Log("[ClimbController] Slide reached the ground — stepping off.");
-                _motor?.SetVerticalVelocity(0f);
-                CleanupSlide();
-                FinishRelease(ClimbEndKind.Landed);
-                return;
-            }
-
             if (u >= 1f) AttachAfterSlide();
+        }
+
+        private enum WallProbe { Wall, Floor, Lost }
+
+        /// <summary>Probes the wall from a chest point. Up-facing hits are reported as Floor, never Wall:
+        /// following a floor or ledge top as if it were the wall is what dragged the body underground.</summary>
+        private WallProbe ProbeSlideWall(Vector3 chest, Vector3 normal, float backoff, float reach, out RaycastHit hit)
+        {
+            if (!Physics.Raycast(chest + normal * backoff, -normal, out hit, reach + backoff,
+                                 SlideProbeMask(), QueryTriggerInteraction.Ignore))
+                return WallProbe.Lost;
+            return hit.normal.y >= WalkableNormalY ? WallProbe.Floor : WallProbe.Wall;
+        }
+
+        /// <summary>Re-sticks a sliding body to the wall. Over a floor/ledge the position is left as is (the
+        /// body keeps descending beside it until PlaceBody meets the ground).</summary>
+        private WallProbe FollowSlideWall(ref Vector3 pos)
+        {
+            WallProbe probe = ProbeSlideWall(pos + Vector3.up * detectHeightOffset, _slideWallNormal, 0.3f,
+                                             slideWallProbe, out RaycastHit hit);
+            if (probe != WallProbe.Wall) return probe;
+            _slideWallNormal = hit.normal;
+            pos = hit.point + hit.normal * rootForwardOffset - Vector3.up * detectHeightOffset;
+            return probe;
         }
 
         /// <summary>Brake on/off (tracks the Use button while sliding). Distance-wise TickSlide just
@@ -205,10 +220,7 @@ namespace Game.Climbing
         /// which reaches from wherever the animation left the hands to these holds.</summary>
         private void AttachAfterSlide()
         {
-            _sliding = false;
-            _slideBraking = false;   // pose return happens in ResumeEnterAnim (brake state → enter clip)
-            HidePrompt();
-            StopSlideParticles();
+            SetPhase(Phase.Dormant);   // drops the brake, prompt and particles; the pose returns in ResumeEnterAnim
 
             // Search for the RIGHT hand's hold at the RIGHT SHOULDER point — hand height (the body
             // hangs rootDownOffset below the hands; chest height picked holds too low) and half a
@@ -218,21 +230,20 @@ namespace Game.Climbing
             // re-derivation) trailing off to the side.
             Vector3 handTarget = transform.position + Vector3.up * rootDownOffset
                                                     + transform.right * (shoulderWidth * 0.5f);
-            if (!FindHoldNear(_currentSurface, handTarget, handTarget + Vector3.up * 10000f, out Vector3 rp, out Quaternion rr))
+            int hold = FindHoldNear(handTarget, slideHoldRadius + rootDownOffset, handTarget, 0f);
+            if (hold < 0)
             {
                 EndSlideToFall("no hold at the stop point");
                 return;
             }
 
-            _handsPending = true;
-            _pendingRightPos = rp;
-            _pendingRightRot = rr;
             _rHandAttached = _lHandAttached = false;   // per-limb: each hand attaches on ITS first step
 
             // Hold-frame bookkeeping the dormant hang still needs (pose switch, facing target): both
             // hands assume the found hold's frame until the real pair resolves at the reach.
-            _rhOutward = _lhOutward = rr * Vector3.forward;
-            _rhUp = _lhUp = rr * Vector3.up;
+            Quaternion holdRot = _currentSurface.Grid.WorldRotation(hold);
+            SetHandHold(true, hold, holdRot);
+            SetHandHold(false, hold, holdRot);
 
             // Pin the body where the slide stopped; only the yaw eases toward the wall facing.
             _attachPinPos = transform.position;
@@ -244,7 +255,7 @@ namespace Game.Climbing
 
             bool feetOnWall = SlideFeetWallCheck();
             _postSlideFreeHang = !feetOnWall;
-            _freeHang = !feetOnWall || Vector3.Dot(AvgOutward(), Vector3.up) < freeHangEnterDot;
+            _freeHang = !feetOnWall || Vector3.Dot(AvgSurfaceNormal(), Vector3.up) < freeHangEnterDot;
             PlayPose(_freeHang, instant: false);   // sets intent only; the enter clip's remainder owns the layer
             ResumeEnterAnim();
 
@@ -263,9 +274,10 @@ namespace Game.Climbing
         /// across the reach. (Move input takes the lighter per-limb path — WakeRigForTraversal.)</summary>
         private void BeginDeferredReach()
         {
-            if (!_handsPending) return;
-            _handsPending = false;
-            AttachHands(_pendingRightPos, _pendingRightRot, reachFromCurrent: true);
+            if (_phase != Phase.Dormant) return;
+            SetPhase(Phase.Climbing);
+            HoldSpatialGrid grid = _currentSurface.Grid;
+            AttachHands(_rhHold, grid.WorldPosition(_rhHold), grid.WorldRotation(_rhHold), reachFromCurrent: true);
             _masterWeightTarget = 1f;
             ReleaseAttachOffset(traverseMoveDuration);   // AttachHands re-pins at the same spot; release into decay
             _atTopDirty = true;
@@ -279,7 +291,7 @@ namespace Game.Climbing
         /// UpdateFeet. The body pin stays until the first successful step releases it.</summary>
         private void WakeRigForTraversal()
         {
-            _handsPending = false;
+            SetPhase(Phase.Climbing);
 
             if (ik != null && !ik.enabled)
             {
@@ -332,18 +344,7 @@ namespace Game.Climbing
             if (logClimbEvents) Debug.Log($"[ClimbController] Slide → fall ({reason}).");
             _motor?.SetVerticalVelocity(-Mathf.Max(_slideSpeed, 0f));
             _regrabCooldownTimer = regrabCooldown;   // don't instantly re-grab the surface just slid off
-            CleanupSlide();
             FinishRelease(ClimbEndKind.Fell);   // ran out of wall — a tether catches this
-        }
-
-        private void CleanupSlide()
-        {
-            _sliding = false;
-            _slideBraking = false;
-            _enterFrozen = false;
-            SetEnterSpeed(1f);
-            HidePrompt();
-            StopSlideParticles();
         }
 
         /// <summary>Starts the slide FX systems (hand sparks etc.). Re-activates GameObjects that a
@@ -376,22 +377,15 @@ namespace Game.Climbing
         /// <summary>True when the surface still has a hold within <paramref name="radius"/> of <paramref name="point"/>.</summary>
         private bool AnyHoldWithin(Vector3 point, float radius)
         {
-            var s = _currentSurface;
-            if (s == null || !s.HoldsReady) return false;
-            Transform st = s.transform;
-            var holds = s.Holds;
-            float sqr = radius * radius;
-            for (int i = 0; i < holds.Count; i++)
-                if ((st.TransformPoint(holds[i].LocalPosition) - point).sqrMagnitude <= sqr)
-                    return true;
-            return false;
+            HoldSpatialGrid grid = _currentSurface != null ? _currentSurface.Grid : null;
+            return grid != null && grid.AnyWithin(point, radius);
         }
 
         /// <summary>Wall probe at foot height — braced needs wall under the feet; hands-only = free hang.
         /// (The same root+foot two-probe lesson as the rope's rope-alone → wall-rappel transition.)</summary>
         private bool SlideFeetWallCheck()
         {
-            Vector3 n = _sliding ? _slideWallNormal : AvgOutward();
+            Vector3 n = _phase == Phase.Sliding ? _slideWallNormal : AvgOutward();
             Vector3 origin = transform.position + Vector3.up * slideFeetProbeHeight + n * 0.3f;
             return Physics.Raycast(origin, -n, slideWallProbe + 0.3f, SlideProbeMask(), QueryTriggerInteraction.Ignore);
         }
@@ -412,7 +406,7 @@ namespace Game.Climbing
         /// climbing paths own it otherwise (slide parenting / hidden on grab).</summary>
         private void UpdateAttachPrompt()
         {
-            if (_isClimbing) return;
+            if (IsClimbing) return;
             if (!showAttachPrompt || !_hasCandidate) { HidePrompt(); return; }
 
             EnsurePrompt();
@@ -493,7 +487,7 @@ namespace Game.Climbing
                 _animator.Play(_hClimbEnter, _climbLayerIndex, 0f);
                 _entering = true;
             }
-            else if (_sliding)
+            else if (_phase == Phase.Sliding)
             {
                 _animator.Play(_hClimbHang, _climbLayerIndex, 0f);   // no enter clip yet — show SOMETHING while sliding
             }
@@ -504,7 +498,7 @@ namespace Game.Climbing
         /// grabs play straight through. A missing event just means the clip never freezes (no soft-lock).</summary>
         public void OnClimbEnterHold()
         {
-            if (!_sliding || !_entering || _enterFrozen) return;
+            if (_phase != Phase.Sliding || !_entering || _enterFrozen) return;
             if (_animator == null || _climbLayerIndex < 0) return;
             var st = _animator.GetCurrentAnimatorStateInfo(_climbLayerIndex);
             if (st.shortNameHash == _hClimbEnter)

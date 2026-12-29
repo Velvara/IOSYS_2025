@@ -10,18 +10,23 @@ namespace Game.Climbing
     public partial class ClimbController
     {
         /// <summary>
-        /// Reach-bottom: if solid ground is within <see cref="reachBottomDistance"/> below the body, step off
-        /// (release with zero vertical velocity). Only once the grab has fully faded in, so it never fires
-        /// during the grab transition. Returns true if it released this frame.
+        /// Reach-bottom: step off when the feet come near solid ground (release with zero vertical velocity).
+        /// It must be ARMED first — by having been clearly above the ground on this climb, or by pressing
+        /// down. A climb grabbed from standing starts with its feet on the floor, and would otherwise step
+        /// straight back off. Only once the grab has fully faded in. Returns true if it released this frame.
         /// </summary>
         private bool TryReachBottom()
         {
-            if (!enableReachBottom || _mantling || _gettingUp) return false;
+            if (!enableReachBottom) return false;
             if (_rig.MasterWeight < 0.99f) return false;   // not while the grab is still fading in
-            Vector3 origin = transform.position + Vector3.up * 0.1f;
-            if (!Physics.Raycast(origin, Vector3.down, reachBottomDistance + 0.1f,
-                                 mantleSurfaceMask, QueryTriggerInteraction.Ignore))
-                return false;
+
+            float clearance = FloorClearance(reachBottomDistance + 0.15f);
+            if (float.IsPositiveInfinity(clearance)) { _bottomArmed = true; return false; }
+            if (clearance > reachBottomDistance) return false;
+
+            bool wantsDown = !_freeHang && _input != null && _input.MoveInput.y <= -minMoveInput;
+            if (!_bottomArmed && !wantsDown) return false;
+
             BeginRelease();   // zeroes vertical velocity for a clean step-off
             if (logClimbEvents) Debug.Log("[ClimbController] Reach-bottom — stepping off near the ground.");
             return true;
@@ -34,8 +39,7 @@ namespace Game.Climbing
         /// </summary>
         private bool TryMantle()
         {
-            if (!enableMantle || _mantling) return false;
-            if (_handsPending) return false;   // post-slide dormant hang: effectors stale (IK off) — the top test would misjudge
+            if (!enableMantle) return false;
             if (IsTrunk && !mantleOnTrunks) return false;   // trunks don't top-out (no standable tip)
             // Two ways to be "at a top": the holds tilt up (trunk tip) OR there's no reachable hold above
             // (a parsed vertical cliff's top holds face HORIZONTALLY, so the orientation test alone misses it).
@@ -47,8 +51,7 @@ namespace Game.Climbing
         }
 
         /// <summary>Cached <see cref="AtSurfaceTop"/> — the hands only change when a step starts or settles,
-        /// so the O(all holds) scan runs on those transitions (see the dirty-marking in TickClimb) instead of
-        /// every frame. Matters on authored cliffs with thousands of holds.</summary>
+        /// so it is only re-asked on those transitions (see the dirty-marking in TickClimb).</summary>
         private bool AtSurfaceTopCached()
         {
             if (_atTopDirty)
@@ -66,21 +69,15 @@ namespace Game.Climbing
         /// </summary>
         private bool AtSurfaceTop()
         {
-            if (_currentSurface == null) return false;
-            var holds = _currentSurface.Holds;
-            if (holds == null || holds.Count == 0) return false;
+            HoldSpatialGrid grid = _currentSurface != null ? _currentSurface.Grid : null;
+            if (grid == null) return false;
 
             Vector3 climbUp = IsTrunk ? TrunkUp() : Vector3.up;
             Vector3 hands = _rig.HandAverage;
-            Transform st = _currentSurface.transform;
-            float reachSqr = mantleReachAbove * mantleReachAbove;
-
-            for (int i = 0; i < holds.Count; i++)
-            {
-                Vector3 delta = st.TransformPoint(holds[i].LocalPosition) - hands;
-                if (Vector3.Dot(delta, climbUp) < mantleHoldAboveMargin) continue;  // not above the hands
-                if (delta.sqrMagnitude <= reachSqr) return false;                   // a reachable up-hold → keep climbing
-            }
+            grid.Query(hands, mantleReachAbove, _nearby);
+            for (int k = 0; k < _nearby.Count; k++)
+                if (Vector3.Dot(grid.WorldPosition(_nearby[k]) - hands, climbUp) >= mantleHoldAboveMargin)
+                    return false;   // a reachable up-hold → keep climbing
             return true;
         }
 
@@ -141,7 +138,7 @@ namespace Game.Climbing
         /// <summary>Starts the scripted top-out: capture start/landing, play ClimbUp, begin fading the IK out.</summary>
         private void BeginMantle(Vector3 landing, Quaternion landRot)
         {
-            _mantling = true;
+            SetPhase(Phase.Mantling);
             _mantleTimer = 0f;
             _mantleStart = transform.position;
             _mantleTarget = landing;
@@ -206,7 +203,7 @@ namespace Game.Climbing
         /// <summary>Animation event at the end of the ClimbUp clip — hands control back to the FSM, standing on top.</summary>
         public void OnMantleComplete()
         {
-            if (_mantling) FinishMantle();
+            if (_phase == Phase.Mantling) FinishMantle();
         }
 
         /// <summary>Completes the top-out: snap to the landing, zero vertical velocity, cool down re-grab, release control.</summary>
@@ -214,7 +211,6 @@ namespace Game.Climbing
         {
             transform.position = _mantleTarget;
             transform.rotation = _mantleTargetRot;
-            _mantling = false;
             _motor?.SetVerticalVelocity(0f);
             _regrabCooldownTimer = regrabCooldown;
 
@@ -222,24 +218,19 @@ namespace Game.Climbing
             // mid-air froze the locomotion flags at their in-flight values (no motor ticks under
             // external control), so the base layer would still play the FALLING pose under the fading
             // climb layer until control returns and TickGrounded refreshes the bools.
-            if (_animator != null)
-            {
-                _animator.SetBool(_hBaseGrounded, true);
-                _animator.SetBool(_hBaseJump, false);
-                _animator.SetBool(_hBaseFreeFall, false);
-            }
+            ParkBaseLayerGrounded();
 
             // Cross-fade the climb pose (ClimbUp ends crouched) out to the standing base idle instead of
-            // dropping the layer instantly — control stays locked (_isClimbing true) until the fade ends.
+            // dropping the layer instantly — control stays locked (still climbing) until the fade ends.
             if (mantleGetupFade > 0f && _animator != null && _climbLayerIndex >= 0)
             {
-                _gettingUp = true;
+                SetPhase(Phase.GettingUp);
                 _getupTimer = 0f;
                 if (logClimbEvents) Debug.Log("[ClimbController] Mantle complete — fading climb pose out to stand.");
             }
             else
             {
-                FinishRelease(ClimbEndKind.Landed);   // isClimbing=false, layer weights 0, ReleaseExternalControl
+                FinishRelease(ClimbEndKind.Landed);   // phase Free, layer weights 0, ReleaseExternalControl
                 if (logClimbEvents) Debug.Log("[ClimbController] Mantle complete — standing on top.");
             }
         }
@@ -257,10 +248,7 @@ namespace Game.Climbing
                 _animator.SetLayerWeight(_climbLayerIndex, 1f - t);
 
             if (t >= 1f)
-            {
-                _gettingUp = false;
-                FinishRelease(ClimbEndKind.Landed);   // isClimbing=false, layer weights 0, ReleaseExternalControl
-            }
+                FinishRelease(ClimbEndKind.Landed);   // phase Free, layer weights 0, ReleaseExternalControl
         }
 
     }

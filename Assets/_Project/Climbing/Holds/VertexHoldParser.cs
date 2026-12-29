@@ -210,6 +210,7 @@ namespace Game.Climbing
                 {
                     LocalPosition = surfaceSpace.InverseTransformPoint(cpos[v]),
                     LocalRotation = invSurf * worldRot,
+                    LocalNormal = invSurf * n,
                     RiskValue = 0f,   // unused — slip risk lives in the per-instance paint (ClimbRiskClass)
                     IconId = 0
                 });

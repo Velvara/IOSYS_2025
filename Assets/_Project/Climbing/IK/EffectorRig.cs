@@ -1,4 +1,3 @@
-using System;
 using UnityEngine;
 using RootMotion.FinalIK;
 
@@ -18,13 +17,10 @@ namespace Game.Climbing
     /// Drives the player's <see cref="FullBodyBipedIK"/> from five climbing effectors (root/body +
     /// both hands + both feet). Each effector interpolates its CURRENT pose from LAST toward NEXT with
     /// a per-effector delay/lag and an ease curve (article's effector model, Snippet 1). The climbing
-    /// controller assigns a NEXT target — usually a hold Transform, so the effector tracks moving
-    /// surfaces — and ticks this each frame; the rig writes position/rotation/weight into the FBBIK
-    /// effectors, which solve the limbs.
+    /// controller assigns a NEXT pose (re-aimed by UpdateTarget if the surface moves) and ticks this each
+    /// frame; the rig writes position/rotation/weight into the FBBIK effectors, which solve the limbs.
     ///
     /// Plain class owned and driven by ClimbController (no MonoBehaviour) for explicit ordering.
-    /// Refinements deferred: article's sin-based rotation weighting, jump foot-stretch, and the
-    /// per-effector offset curve are stubbed via <see cref="OffsetProvider"/> until later phases.
     /// </summary>
     public class EffectorRig
     {
@@ -38,9 +34,8 @@ namespace Game.Climbing
         private readonly Quaternion[] _lastRot = new Quaternion[Count];
         private readonly Quaternion[] _currentRot = new Quaternion[Count];
 
-        private readonly Transform[] _nextHold = new Transform[Count];        // target hold (may move); null => fallback pose
-        private readonly Vector3[] _nextPosFallback = new Vector3[Count];
-        private readonly Quaternion[] _nextRotFallback = new Quaternion[Count];
+        private readonly Vector3[] _nextPos = new Vector3[Count];
+        private readonly Quaternion[] _nextRot = new Quaternion[Count];
 
         private readonly float[] _moveDuration = new float[Count];
         private readonly float[] _elapsed = new float[Count];
@@ -62,12 +57,6 @@ namespace Game.Climbing
         /// <summary>Master weight, faded 0→1 on grab and 1→0 on release. Scales all effector weights.</summary>
         public float MasterWeight { get; private set; }
 
-        /// <summary>
-        /// Optional per-effector positional offset (e.g. a reach "bow" during a move). Argument is the
-        /// signed normalized progress in [-0.5, 0.5] (0 at mid-move). Supplied by the controller; null = none.
-        /// </summary>
-        public Func<ClimbEffector, float, Vector3> OffsetProvider;
-
         public EffectorRig(FullBodyBipedIK ik, AnimationCurve ease)
         {
             _ik = ik;
@@ -78,7 +67,7 @@ namespace Game.Climbing
             {
                 _lastRot[i] = Quaternion.identity;
                 _currentRot[i] = Quaternion.identity;
-                _nextRotFallback[i] = Quaternion.identity;
+                _nextRot[i] = Quaternion.identity;
                 _weight[i] = 1f;
                 _rotOffset[i] = Quaternion.identity;
             }
@@ -119,9 +108,8 @@ namespace Game.Climbing
         public void SnapToPose(ClimbEffector e, Vector3 pos, Quaternion rot)
         {
             int i = (int)e;
-            _nextHold[i] = null;
-            _nextPosFallback[i] = pos;
-            _nextRotFallback[i] = rot;
+            _nextPos[i] = pos;
+            _nextRot[i] = rot;
             _currentPos[i] = _lastPos[i] = pos;
             _currentRot[i] = _lastRot[i] = rot;
             _moving[i] = false;
@@ -129,29 +117,14 @@ namespace Game.Climbing
 
         // -- Target assignment (controller calls these) --
 
-        /// <summary>Move an effector toward a hold Transform over <paramref name="duration"/> seconds.</summary>
-        public void SetHoldTarget(ClimbEffector e, Transform hold, float duration, float delay = 0f, float lag = 0f)
-        {
-            int i = (int)e;
-            _lastPos[i] = _currentPos[i];
-            _lastRot[i] = _currentRot[i];
-            _nextHold[i] = hold;
-            _moveDuration[i] = Mathf.Max(0.0001f, duration);
-            _delay[i] = Mathf.Max(0f, delay);
-            _lag[i] = lag;
-            _elapsed[i] = 0f;
-            _moving[i] = true;
-        }
-
         /// <summary>Move an effector toward a fixed world pose (e.g. a raycast foot point) over a duration.</summary>
         public void SetPoseTarget(ClimbEffector e, Vector3 pos, Quaternion rot, float duration, float delay = 0f, float lag = 0f)
         {
             int i = (int)e;
             _lastPos[i] = _currentPos[i];
             _lastRot[i] = _currentRot[i];
-            _nextHold[i] = null;
-            _nextPosFallback[i] = pos;
-            _nextRotFallback[i] = rot;
+            _nextPos[i] = pos;
+            _nextRot[i] = rot;
             _moveDuration[i] = Mathf.Max(0.0001f, duration);
             _delay[i] = Mathf.Max(0f, delay);
             _lag[i] = lag;
@@ -159,14 +132,16 @@ namespace Game.Climbing
             _moving[i] = true;
         }
 
-        /// <summary>Instantly lock an effector to a hold (snap-grab on entry, no interpolation).</summary>
-        public void SnapToHold(ClimbEffector e, Transform hold)
+        /// <summary>Re-aims an effector at its SAME hold after the surface moved: a settled effector follows
+        /// at once, one mid-move keeps its timing and just lands on the new spot.</summary>
+        public void UpdateTarget(ClimbEffector e, Vector3 pos, Quaternion rot)
         {
             int i = (int)e;
-            _nextHold[i] = hold;
-            _currentPos[i] = _lastPos[i] = hold.position;
-            _currentRot[i] = _lastRot[i] = hold.rotation;
-            _moving[i] = false;
+            _nextPos[i] = pos;
+            _nextRot[i] = rot;
+            if (_moving[i]) return;
+            _currentPos[i] = _lastPos[i] = pos;
+            _currentRot[i] = _lastRot[i] = rot;
         }
 
         /// <summary>Per-frame update: interpolate each effector and write the result into FBBIK.</summary>
@@ -176,15 +151,7 @@ namespace Game.Climbing
 
             for (int i = 0; i < Count; i++)
             {
-                if (_moving[i])
-                    StepMove(i, dt);
-                else if (_nextHold[i] != null)
-                {
-                    // Reached + attached to a (possibly moving) hold: track it.
-                    _currentPos[i] = _nextHold[i].position;
-                    _currentRot[i] = _nextHold[i].rotation;
-                }
-
+                if (_moving[i]) StepMove(i, dt);
                 WriteEffector(i);
             }
         }
@@ -198,8 +165,8 @@ namespace Game.Climbing
             float time = Mathf.Max(0.0001f, _moveDuration[i] - _delay[i] + _lag[i]);
             float adjusted = Mathf.Clamp(_elapsed[i] - _delay[i], 0f, time);
 
-            Vector3 nextPos = _nextHold[i] != null ? _nextHold[i].position : _nextPosFallback[i];
-            Quaternion nextRot = _nextHold[i] != null ? _nextHold[i].rotation : _nextRotFallback[i];
+            Vector3 nextPos = _nextPos[i];
+            Quaternion nextRot = _nextRot[i];
 
             if (adjusted >= time)
             {
@@ -215,9 +182,6 @@ namespace Game.Climbing
             float eased = _ease.Evaluate(t);
             _currentPos[i] = Vector3.LerpUnclamped(_lastPos[i], nextPos, eased);
             _currentRot[i] = Quaternion.SlerpUnclamped(_lastRot[i], nextRot, eased);
-
-            if (OffsetProvider != null)
-                _currentPos[i] += OffsetProvider((ClimbEffector)i, Mathf.Clamp(t - 0.5f, -0.5f, 0.5f));
         }
 
         private void WriteEffector(int i)

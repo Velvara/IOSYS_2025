@@ -6,9 +6,9 @@ namespace Game.Climbing
     /// <summary>
     /// Surface-following ("geodesic") reachability over a surface's hold graph. Starting at an anchor
     /// hold, it hops hold → neighbouring hold — each neighbour within a link radius and facing the same
-    /// way — accumulating the straight distance of each hop, and marks every hold whose accumulated
-    /// path stays within a length budget. This is the carbine tether's "how far can the rope reach
-    /// along the wall": measured PROGRESSIVELY hold to hold (never a sphere / geometry cast), so the
+    /// way, or across an INNER corner (the same rules hand steps use) — accumulating the straight distance of
+    /// each hop, and marks every hold whose accumulated path stays within a length budget. This is the
+    /// carbine tether's "how far can the rope reach along the wall": measured PROGRESSIVELY hold to hold (never a sphere / geometry cast), so the
     /// reach wraps around the surface instead of cutting through it, and can't shortcut across a gap
     /// or around a convex corner. One-time per carbine placement; allocates a few working buffers.
     /// </summary>
@@ -18,10 +18,13 @@ namespace Game.Climbing
         /// set to the climber's max hand-step reach, so "adjacent" means "steppable between".</param>
         /// <param name="linkFacingDot">Two holds only link if their outward normals agree by at least
         /// this dot — keeps the path on one face, so it can't wrap around a pillar's far side.</param>
+        /// <param name="innerCornerMinDot">Inner-corner links are allowed down to this normal dot
+        /// (see HoldSpatialGrid.IsInnerCorner); pass 1 to forbid them.</param>
         /// <param name="reachable">Result, sized ≥ grid.Count: true for every reachable hold.</param>
         /// <returns>Count of reachable holds (includes the anchor).</returns>
         public static int ComputeReachable(HoldSpatialGrid grid, int anchor, float budget,
-                                           float linkRadius, float linkFacingDot, bool[] reachable)
+                                           float linkRadius, float linkFacingDot, float innerCornerMinDot,
+                                           bool[] reachable)
         {
             if (grid == null || reachable == null) return 0;
             int n = grid.Count;
@@ -35,8 +38,9 @@ namespace Game.Climbing
             var heap = new MinHeap(n);
             heap.Push(anchor, 0f);
             var nbr = new List<int>(64);
-            Vector3[] pos = grid.Positions;
-            Vector3[] nrm = grid.Normals;
+            Vector3[] pos = grid.RigidPositions;
+            Vector3[] nrm = grid.RigidNormals;
+            Vector3[] grip = grid.RigidGrips;
             int reached = 0;
 
             while (heap.Pop(out int u, out float du))
@@ -47,12 +51,13 @@ namespace Game.Climbing
 
                 Vector3 pu = pos[u];
                 Vector3 nu = nrm[u];
-                grid.QueryInRadius(pu, linkRadius, nbr);
+                grid.QueryRigid(pu, linkRadius, nbr);
                 for (int k = 0; k < nbr.Count; k++)
                 {
                     int v = nbr[k];
                     if (v == u) continue;
-                    if (Vector3.Dot(nu, nrm[v]) < linkFacingDot) continue;   // stay on the same face
+                    if (Vector3.Dot(grip[u], grip[v]) < linkFacingDot && Vector3.Dot(nu, nrm[v]) < linkFacingDot &&
+                        !HoldSpatialGrid.IsInnerCorner(pu, nu, pos[v], nrm[v], innerCornerMinDot)) continue;
                     float nd = du + Vector3.Distance(pu, pos[v]);
                     if (nd <= budget && nd < dist[v]) { dist[v] = nd; heap.Push(v, nd); }
                 }

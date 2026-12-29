@@ -16,6 +16,14 @@ namespace Game.Climbing
             return o.sqrMagnitude > 1e-4f ? o.normalized : _rhOutward;
         }
 
+        /// <summary>Average TRUE surface normal at the hands. Unlike <see cref="AvgOutward"/> (horizontalised for
+        /// gripping) it tilts with the rock, so it is what tells an overhang from a vertical wall.</summary>
+        private Vector3 AvgSurfaceNormal()
+        {
+            Vector3 n = _rhNormal + _lhNormal;
+            return n.sqrMagnitude > 1e-4f ? n.normalized : _rhNormal;
+        }
+
         /// <summary>True while climbing a procedural surface (a Flora trunk), where holds carry a trunk-axis up.</summary>
         private bool IsTrunk =>
             _currentSurface != null && _currentSurface.Source == ClimbableSurface.ClimbHoldSource.Procedural;
@@ -35,6 +43,7 @@ namespace Game.Climbing
         /// </summary>
         private void UpdateBodyPose(bool instant = false)
         {
+            Vector3 previous = transform.position;   // last floor-safe spot (see PlaceBody)
             Vector3 avgOut = AvgOutward();
 
             // ---- Rotation ----
@@ -68,7 +77,7 @@ namespace Game.Climbing
             // FBBIK keeps the gripping hand ON its world-space hold — a post-solve bone turn drags it off.
             // Keep this angle modest (the arms must still reach the holds); the rest of the "look away from the
             // wall" comes from the head turn (ApplyBracedReadyTurn).
-            if (_mode == ClimbMode.BracedReady && _readyT > 0.001f)
+            if (_readyT > 0.001f)
             {
                 float sign = bracedReadyTurnInvert ? -_readySign : _readySign;
                 transform.rotation = Quaternion.AngleAxis(bracedReadyTorsoAngle * _readyT * sign, transform.up) * transform.rotation;
@@ -111,6 +120,9 @@ namespace Game.Climbing
 
             // Torso standoff push — gated by `enableStandoff` and scaled by _bracedWeight (no push in free hang).
             ApplyStandoff(avgOut, instant);
+
+            // The hang formula only knows about holds — never let it hang the feet through the floor.
+            PlaceBody(previous, transform.position, instant ? SnapStepUp : MoveStepUp);
         }
 
         /// <summary>Sets the pendulum's tuning + segment lengths so its rest matches the rigid body drop.</summary>
@@ -155,7 +167,7 @@ namespace Game.Climbing
         /// </summary>
         private void TwistSpine()
         {
-            if (!_isClimbing || !usePendulum || _pendulum == null || spineBone == null || _rig == null) return;
+            if (!IsClimbing || !usePendulum || _pendulum == null || spineBone == null || _rig == null) return;
             float w = spineSwingWeight * _rig.MasterWeight;
             if (w <= 0.001f) return;
 
@@ -196,9 +208,9 @@ namespace Game.Climbing
         /// </summary>
         private void HeadLook()
         {
-            if (!_isClimbing || headBone == null || _rig == null) return;
+            if (!IsClimbing || headBone == null || _rig == null) return;
             // Fade the look-at out as the BracedReady peek turns in (ApplyBracedReadyTurn owns the head then).
-            float readyFade = _mode == ClimbMode.BracedReady ? (1f - _readyT) : 1f;
+            float readyFade = 1f - _readyT;
             float w = headLookWeight * _rig.MasterWeight * readyFade;
             if (w <= 0.001f) return;
 
@@ -346,7 +358,7 @@ namespace Game.Climbing
                 _postSlideFreeHang = false;
             }
 
-            float d = Vector3.Dot(AvgOutward(), Vector3.up);
+            float d = Vector3.Dot(AvgSurfaceNormal(), Vector3.up);
             if (!_freeHang && d < freeHangEnterDot) PlayPose(true, instant: false);
             else if (_freeHang && d > freeHangExitDot) PlayPose(false, instant: false);
         }

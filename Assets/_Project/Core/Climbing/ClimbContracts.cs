@@ -18,6 +18,11 @@ namespace Game.Core.Climbing
         /// <summary>Local-space orientation: up = surface up, forward = outward (grab) normal.</summary>
         public Quaternion LocalRotation;
 
+        /// <summary>Local-space TRUE surface normal (unit). LocalRotation's forward is horizontalised for the
+        /// grip, which hides overhangs; this keeps the real tilt. Zero = not baked (older bakes, trunks) →
+        /// consumers fall back to the grip forward.</summary>
+        public Vector3 LocalNormal;
+
         /// <summary>Tumble-roll risk for this hold (0..1). Trunks use ClimbableSurface.fallbackRisk.</summary>
         public float RiskValue;
 

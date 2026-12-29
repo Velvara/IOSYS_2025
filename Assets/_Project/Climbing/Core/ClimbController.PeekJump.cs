@@ -1,13 +1,11 @@
 using UnityEngine;
-using Unity.Cinemachine;
 
 namespace Game.Climbing
 {
     /// <summary>
-    /// ClimbController — BracedReady peek sub-state + climb jump-off: hand release / torso-head turn,
-    /// latched side-swap, the jump-arc orbit camera (driven from CinemachineCore.CameraUpdatedEvent,
-    /// AFTER the brain — a LateUpdate write would be re-damped), the trajectory preview, wind-up →
-    /// leave-wall launch, the post-launch airborne hold, and the buffered mid-air wall catch.
+    /// ClimbController — BracedReady peek + climb jump-off: hand release / torso-head turn, latched
+    /// side-swap, the trajectory preview, wind-up → leave-wall launch, the post-launch airborne hold, and
+    /// the buffered mid-air wall catch. The camera side lives in ClimbController.Camera.cs.
     /// </summary>
     public partial class ClimbController
     {
@@ -20,12 +18,12 @@ namespace Game.Climbing
             // cast is clean here, and the saved value is reused by the jump-off AND the trajectory line.
             _bracedReadyJumpDir = ComputeWallOutward();
 
-            // Side = inverse of the camera look direction (dev preference): looking toward body-right → peek
-            // LEFT (release left hand); looking left or straight → peek RIGHT.
+            // Preferred side = inverse of the camera look direction (dev preference): looking toward body-right
+            // → peek LEFT (release left hand); looking left or straight → peek RIGHT. If a wall would push the
+            // camera in on that side and the other one is freer, peek there instead.
             Vector3 lookFwd = _cam != null ? _cam.forward : transform.forward;
-            bool releaseLeft = Vector3.Dot(lookFwd, transform.right) > 0f;
-            _readySign = releaseLeft ? +1 : -1;
-            _mode = ClimbMode.BracedReady;
+            _readySign = _camera.PlanPeek(Vector3.Dot(lookFwd, transform.right) > 0f ? +1 : -1);
+            SetPhase(Phase.BracedReady);
             _readyReturning = false;
             _pendingSwap = false;
             _pendulumFrozen = true;
@@ -33,8 +31,9 @@ namespace Game.Climbing
             // Announce the jump cost: the stamina bar flashes the chunk that WOULD be spent.
             // Nothing drains here — it's only paid if the jump actually fires (BeginClimbJump).
             _stamina?.SetPendingStaminaCost(_stamina.ClimbJumpStaminaCost);
-            SnapshotBracedReadyCamera();          // compute the arc + freeze the rig + engage the arc camera
-            if (logClimbEvents) Debug.Log($"[ClimbController] BracedReady — releasing {(releaseLeft ? "LEFT" : "RIGHT")} hand.");
+            if (_cam == null) ResolveCamera();
+            _camera.BeginPeek(_readySign);        // freeze free-look + engage the arc camera
+            if (logClimbEvents) Debug.Log($"[ClimbController] BracedReady — releasing {(_readySign > 0 ? "LEFT" : "RIGHT")} hand.");
         }
 
         /// <summary>BracedReady per-frame: ease the turn in/out, fade the released hand's IK pin, keep feet planted.</summary>
@@ -87,7 +86,8 @@ namespace Game.Climbing
             }
             _rig.SetRotationOffset(released, rotOff);
 
-            DriveBracedReadyCamera();   // root yaw + shoulder + side, lerped by _readyT toward the current side
+            // While a swap un-turns, the camera already heads for the other side.
+            _camera.TickPeek(_pendingSwap ? -_readySign : _readySign, _readyReturning && !_pendingSwap, dt);
             UpdateFeet(dt);             // feet stay planted; legs idle via the legs-only-when-moving logic
 
             if (_readyReturning && _readyT <= 0f)
@@ -99,164 +99,7 @@ namespace Game.Climbing
                     _readyReturning = false;
                 }
                 else
-                {
-                    RestoreBracedReadyCamera();  // square + unfreeze the rig (resyncs from the now-squared root)
-                    _mode = ClimbMode.Climbing;
-                    _readyReturning = false;
-                    _pendulumFrozen = false;
-                    _stamina?.SetPendingStaminaCost(0f);   // backed out — the announced cost is never paid
-                }
-            }
-        }
-
-        /// <summary>Engage the jump-arc orbit camera: compute the arc from the current jump trajectory, freeze
-        /// PlayerCameraRig, and start blending the camera onto the arc (applied in the after-brain event).</summary>
-        private void SnapshotBracedReadyCamera()
-        {
-            if (_cam == null && Camera.main != null) _cam = Camera.main.transform;   // safety re-resolve
-            ComputeArc();
-            _arcActive = true;
-            _arcBlend = 0f;
-            _arcAngle = _readySign >= 0 ? 0f : 180f;   // start at the entry side's arc end
-            _jumpCamHold = false;
-            _reattachBlend = false;
-            _cameraOverridden = true;
-            _cameraRig?.SetFrozen(true);
-        }
-
-        /// <summary>Per-frame arc STATE update (the after-brain event does the actual camera move): sweep the angle toward the
-        /// DESTINATION side's end (0 or 180, through 90 on a swap) and ease the blend in — out when returning to climb.
-        /// During a swap the destination is the OTHER side already while _pendingSwap is set (before _readySign flips at
-        /// the squared-up point), so the camera sweep spans the character's whole un-turn + re-turn — arcSwapDuration can
-        /// use that full window and still arrive with the body.</summary>
-        private void DriveBracedReadyCamera()
-        {
-            if (!_arcActive) return;
-            int destSign = _pendingSwap ? -_readySign : _readySign;
-            float target = destSign >= 0 ? 0f : 180f;
-            _arcAngle = Mathf.MoveTowards(_arcAngle, target, (180f / Mathf.Max(0.0001f, arcSwapDuration)) * Time.deltaTime);
-            bool returningToClimb = _readyReturning && !_pendingSwap;
-            _arcBlend = Mathf.MoveTowards(_arcBlend, returningToClimb ? 0f : 1f, Time.deltaTime / Mathf.Max(0.0001f, arcBlendDuration));
-        }
-
-        /// <summary>Hand the camera back: capture Camera.main's current pose, unfreeze the rig, and blend the camera
-        /// back to free-look over camReattachRestoreTime (after-brain event). Used for Use-return, exit, and mid-jump reattach.</summary>
-        private void RestoreBracedReadyCamera()
-        {
-            if (!_cameraOverridden) return;
-            if (_cam != null) { _reattachFromPos = _cam.position; _reattachFromRot = _cam.rotation; }
-            _reattachBlend = true;
-            _reattachT = 0f;
-            _arcActive = false;
-            _jumpCamHold = false;
-            _cameraOverridden = false;
-            _cameraRig?.SetFrozen(false);   // free-look resumes; the after-brain event blends the camera to it
-        }
-
-        /// <summary>Computes the jump-arc: center = midpoint of the wall-hit (initial) and the trajectory end;
-        /// radius = half the horizontal distance (× arcRadiusScale, clamped); axes = jump dir (90°) + wall tangent
-        /// (0°/180°). Far/90° height dips to the raw midpoint unless orbitAtCharacterHeight; arcHeightOffset raises
-        /// the camera (look-at stays on the middle point).</summary>
-        private void ComputeArc()
-        {
-            Vector3 initial = _bracedReadyJumpHit;
-            int count = FillTrajectory();
-            Vector3 end = count > 0 ? _trajPoints[count - 1] : initial + _bracedReadyJumpDir * 3f;
-            Vector3 mid = (initial + end) * 0.5f;
-            float baseInitialY = initial.y;
-            float baseFarY = orbitAtCharacterHeight ? initial.y : mid.y;
-            _arcInitialY = baseInitialY + arcHeightOffset;
-            _arcFarY = baseFarY + arcHeightOffset;
-            _arcCenter = new Vector3(mid.x, 0f, mid.z);
-            float baseRadius = Vector3.Distance(new Vector3(initial.x, 0f, initial.z), new Vector3(end.x, 0f, end.z)) * 0.5f;
-            _arcRadius = Mathf.Clamp(baseRadius * arcRadiusScale, arcRadiusClamp.x, arcRadiusClamp.y);
-            _arcJumpDir = _bracedReadyJumpDir;
-            _arcWallDir = Vector3.Cross(Vector3.up, _arcJumpDir).normalized;
-            _arcLookAt = new Vector3(mid.x, baseFarY, mid.z);
-
-            // Ellipse mode's crossing point: the predicted jump END pulled back toward the character
-            // (along −jumpDir, so the camera can't clip the target climbable), at camera height.
-            Vector3 pulled = end - _arcJumpDir * ellipseMidPullback;
-            _ellipseMid = new Vector3(pulled.x, _arcFarY, pulled.z);
-        }
-
-        /// <summary>Camera position along the peek path at angle a (deg). Arc mode: the circular orbit
-        /// around the middle point. Ellipse mode (cameraPathEllipse): a quadratic curve with the SAME
-        /// side endpoints whose crossing point (at 90°) is the predicted jump end pulled back toward
-        /// the character (<see cref="_ellipseMid"/>) — the camera sweeps out toward the target wall and
-        /// back instead of orbiting. Settled peeks frame identically either way.</summary>
-        private Vector3 CameraPathPos(float aDeg)
-        {
-            if (!cameraPathEllipse) return ArcCameraPos(aDeg);
-            float t = Mathf.Clamp01(aDeg / 180f);
-            Vector3 p0 = ArcCameraPos(0f);
-            Vector3 p2 = ArcCameraPos(180f);
-            // Quadratic Bézier whose control point is placed so the curve passes THROUGH _ellipseMid at t=0.5.
-            Vector3 c = 2f * _ellipseMid - 0.5f * (p0 + p2);
-            float u = 1f - t;
-            return u * u * p0 + 2f * u * t * c + t * t * p2;
-        }
-
-        /// <summary>Camera position on the arc at angle a (deg): 0/180 = ±wall tangent (initial height), 90 = jump
-        /// dir (far height). Horizontal circle of radius R around the trajectory midpoint.</summary>
-        private Vector3 ArcCameraPos(float aDeg)
-        {
-            float a = aDeg * Mathf.Deg2Rad;
-            Vector3 h = _arcCenter + _arcRadius * (Mathf.Cos(a) * _arcWallDir + Mathf.Sin(a) * _arcJumpDir);
-            return new Vector3(h.x, Mathf.Lerp(_arcInitialY, _arcFarY, Mathf.Sin(a)), h.z);
-        }
-
-        /// <summary>Applies the climb camera override to the brain's output camera, fired from
-        /// CinemachineCore.CameraUpdatedEvent so it runs AFTER the brain writes the transform (a LateUpdate write
-        /// would be re-damped back toward free-look). Drives the peek arc (blended), the jump-hold (follow the
-        /// character), or the reattach/exit blend back to free-look.</summary>
-        private void OnCameraUpdated(CinemachineBrain brain)
-        {
-            if (_cam == null && Camera.main != null) { _mainCam = Camera.main; _cam = _mainCam.transform; }
-            if (_cam == null) return;
-            if (brain == null || brain.OutputCamera != _mainCam) return;   // only the camera we own
-            if (_arcActive)
-            {
-                Vector3 arcPos = CameraPathPos(_arcAngle);
-                Vector3 lookTarget = _arcLookAt;
-                if (cameraPathEllipse)
-                {
-                    // Sweeping past/through the middle region: hand the gaze to the CHARACTER around
-                    // the crossing, easing back onto the middle point toward either side — so a
-                    // settled peek frames exactly like arc mode and only the swap's gaze differs.
-                    float w = 1f - Mathf.Abs(_arcAngle - 90f) / 90f;   // 0 at the sides, 1 at the crossing
-                    w = Mathf.SmoothStep(0f, 1f, w);
-                    Vector3 chest = transform.position + Vector3.up * detectHeightOffset;
-                    lookTarget = Vector3.Lerp(_arcLookAt, chest, w);
-                }
-                Vector3 toC = lookTarget - arcPos;
-                Quaternion arcRot = toC.sqrMagnitude > 1e-6f ? Quaternion.LookRotation(toC.normalized, Vector3.up) : _cam.rotation;
-                _cam.SetPositionAndRotation(Vector3.Lerp(_cam.position, arcPos, _arcBlend),
-                                            Quaternion.Slerp(_cam.rotation, arcRot, _arcBlend));
-            }
-            else if (_jumpCamHold)
-            {
-                // Parked viewpoint: stay at the arc spot and turn to keep the character (chest) framed.
-                Vector3 toChar = (transform.position + Vector3.up * detectHeightOffset) - _jumpCamPos;
-                Quaternion look = toChar.sqrMagnitude > 1e-6f
-                    ? Quaternion.LookRotation(toChar.normalized, Vector3.up)
-                    : _cam.rotation;
-                // Ease the initial turn from the arc's look-at onto the character (no snap on the Jump press);
-                // the target keeps moving during the ease, so this blends toward the LIVE look each frame.
-                if (_jumpCamTurnT < 1f)
-                {
-                    _jumpCamTurnT = Mathf.Min(1f, _jumpCamTurnT + Time.deltaTime / Mathf.Max(0.0001f, jumpCamTurnDuration));
-                    look = Quaternion.Slerp(_jumpCamFromRot, look, Mathf.SmoothStep(0f, 1f, _jumpCamTurnT));
-                }
-                _cam.SetPositionAndRotation(_jumpCamPos, look);
-            }
-            else if (_reattachBlend)
-            {
-                _reattachT = Mathf.Min(1f, _reattachT + Time.deltaTime / Mathf.Max(0.0001f, camReattachRestoreTime));
-                float t = Mathf.SmoothStep(0f, 1f, _reattachT);
-                _cam.SetPositionAndRotation(Vector3.Lerp(_reattachFromPos, _cam.position, t),
-                                            Quaternion.Slerp(_reattachFromRot, _cam.rotation, t));
-                if (_reattachT >= 1f) _reattachBlend = false;
+                    SetPhase(Phase.Climbing);    // leaving the peek hands back the camera + drops the announced cost
             }
         }
 
@@ -319,10 +162,8 @@ namespace Game.Climbing
         /// clip's "leave wall" animation event (OnClimbJumpLeaveWall) — or the safety timeout — fires the launch.</summary>
         private void BeginClimbJump()
         {
-            _climbJumping = true;
+            SetPhase(Phase.JumpWindup);
             _jumpTimer = 0f;
-            _pendingSwap = false;
-            _readyReturning = false;
             // Pay the announced jump cost (clamped at zero — an empty bar still jumps, but lands
             // fatigued) and stop the HUD preview flash.
             if (_stamina != null)
@@ -333,17 +174,7 @@ namespace Game.Climbing
             // Use the wall-perpendicular direction captured (squared, pre-turn) at BracedReady enter — so the
             // body's peek turn never inclines the launch. Recompute only if it's somehow unset.
             _jumpOutwardDir = _bracedReadyJumpDir.sqrMagnitude > 1e-4f ? _bracedReadyJumpDir : ComputeWallOutward();
-            // Park the camera where the arc left it — it stays PUT through the jump, turning to track
-            // the character (until reattach, landing, or the jumpCamFallRelease fall height). The turn
-            // from the arc's look-at onto the character is eased over jumpCamTurnDuration.
-            if (_cam != null)
-            {
-                _jumpCamPos = _cam.position;
-                _jumpCamFromRot = _cam.rotation;
-                _jumpCamTurnT = 0f;
-            }
-            _arcActive = false;
-            _jumpCamHold = true;
+            _camera.Park();   // stays put through the jump, turning to track the character
             if (_animator != null && _climbLayerIndex >= 0)
             {
                 if (_animator.HasState(_climbLayerIndex, _hClimbJump))
@@ -360,7 +191,6 @@ namespace Game.Climbing
         {
             _jumpTimer += dt;
             _readyT = Mathf.MoveTowards(_readyT, 0f, dt / Mathf.Max(0.0001f, bracedReadyTurnDuration));  // square the body up
-            // Camera is held (following the character) by the _jumpCamHold branch in LateUpdate.
             UpdateFeet(dt);
             if (_jumpTimer >= climbJumpSafetyTimeout) FinishClimbJump();
         }
@@ -368,7 +198,7 @@ namespace Game.Climbing
         /// <summary>Animation event on the ClimbJump clip — the frame the character leaves the wall.</summary>
         public void OnClimbJumpLeaveWall()
         {
-            if (_climbJumping) FinishClimbJump();
+            if (_phase == Phase.JumpWindup) FinishClimbJump();
         }
 
         /// <summary>Leaves the wall: apply the launch, hand control to the motor (airborne), and enter the airborne
@@ -376,14 +206,13 @@ namespace Game.Climbing
         /// or falls past jumpRagdollFallHeight. Re-grab is blocked until the post-jump 180° turn completes.</summary>
         private void FinishClimbJump()
         {
-            _climbJumping = false;
             _jumpStartY = transform.position.y;
             _motor?.AddLaunchVelocity(_jumpOutwardDir * climbJumpOutward, climbJumpDecay);
             _motor?.SetVerticalVelocity(climbJumpUp);
             _motor?.SuppressAirControl(climbJumpNoAirControlTime);   // clean arc — no input steering/bending
+            Physics.SyncTransforms();                 // the CharacterController must sweep from HERE, not its pre-climb spot
             _controlLock?.ReleaseExternalControl();   // motor flies the body from here (airborne)
-            _isClimbing = false;       // motor drives + grab/catch detection re-enables; the hold runs in Update
-            _jumpAirborne = true;      // hold ClimbJump's last frame + camera until land / catch / fall
+            SetPhase(Phase.JumpAirborne);             // hold the pose + camera until land / catch / fall; grabs re-enable
             _stamina?.SetClimbState(false, false);
             _stamina?.HoldStaminaUntilGrounded();   // no regen mid-arc — resumes on landing or reattach
             // Turn 180° to face the jump direction over jumpTurnDuration; reattach is blocked until it completes.
@@ -418,13 +247,11 @@ namespace Game.Climbing
                 _rig.Tick(dt);
             }
             if (_animator != null && _climbLayerIndex >= 0) _animator.SetLayerWeight(_climbLayerIndex, 1f);
-            // Camera parked at the arc spot, tracking the character (the _jumpCamHold branch in OnCameraUpdated).
 
             // Release the parked viewpoint early on a real fall — the camera eases back to normal
             // free-look while the ClimbJump pose hold continues (land / reattach / ragdoll height
             // still end the hold itself).
-            if (_cameraOverridden && (_jumpStartY - transform.position.y) > jumpCamFallRelease)
-                RestoreBracedReadyCamera();
+            if (_jumpStartY - transform.position.y > jumpCamFallRelease) _camera.Restore();
 
             CharacterController cc = _motor?.Controller;
             // Land only once descending, so the launch frame's stale isGrounded doesn't end the hold instantly.
@@ -443,8 +270,8 @@ namespace Game.Climbing
         /// <summary>Ends the airborne hold — drop the ClimbJump pose + camera back to locomotion.</summary>
         private void EndJumpAirborne()
         {
-            _jumpAirborne = false;
-            _jumpReattachBlocked = false;
+            SetPhase(Phase.Free);   // hands the camera back too
+            _readyT = 0f;
             _rig?.SetMasterWeight(0f);
             if (_animator != null)
             {
@@ -452,7 +279,6 @@ namespace Game.Climbing
                 if (_climbLayerIndex >= 0) _animator.SetLayerWeight(_climbLayerIndex, 0f);
                 if (_climbLegsLayerIndex >= 0) _animator.SetLayerWeight(_climbLegsLayerIndex, 0f);
             }
-            if (_cameraOverridden) RestoreBracedReadyCamera();
             if (ik != null) ik.enabled = false;   // solver back to sleep (no reattach happened)
             if (logClimbEvents) Debug.Log("[ClimbController] Jump airborne hold ended (land / fall).");
         }
@@ -462,7 +288,7 @@ namespace Game.Climbing
         /// IK-driven, so rotating it post-solve drags no hand. Scaled by the eased <see cref="_readyT"/>.</summary>
         private void ApplyBracedReadyTurn()
         {
-            if (_mode != ClimbMode.BracedReady || _rig == null || headBone == null) return;
+            if (_phase == Phase.Free || _rig == null || headBone == null) return;
             float w = _readyT * _rig.MasterWeight;
             if (w <= 0.001f) return;
             float sign = bracedReadyTurnInvert ? -_readySign : _readySign;

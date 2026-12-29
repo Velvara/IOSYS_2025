@@ -626,6 +626,7 @@ public class CarbineController : MonoBehaviour
     // still measures the physical 3D rope for the pay-out visual and the off-wall ground clamp.
     private ClimbableSurface _carbineSurface;
     private bool[] _reachable;
+    private readonly List<int> _nearbyHolds = new List<int>(128);   // reused query buffer
 
     private void ComputeReachableSet()
     {
@@ -635,12 +636,13 @@ public class CarbineController : MonoBehaviour
 
         var holds = _carbineSurface.Holds;
         float link = Mathf.Max(0.05f, _climb.MaxStepReach);   // "adjacent" = one hand-step apart
-        var grid = new HoldSpatialGrid(holds, _carbineSurface.transform, link);
-        int anchor = grid.NearestIndex(AnchorPoint);
+        HoldSpatialGrid grid = _carbineSurface.Grid;
+        int anchor = grid.Nearest(AnchorPoint, link);
         float budget = Mathf.Max(0f, _tether.RopeLength - ropeEndMargin);
 
         _reachable = new bool[holds.Count];
-        int reached = HoldGeodesic.ComputeReachable(grid, anchor, budget, link, _climb.FacingCoherence, _reachable);
+        int reached = HoldGeodesic.ComputeReachable(grid, anchor, budget, link, _climb.FacingCoherence,
+                                                   _climb.InnerCornerMinDot, _reachable);
         if (logEvents)
             Debug.Log($"[CarbineController] Reachable holds within {budget:0.0} m of rope along the surface: " +
                       $"{reached}/{holds.Count} (link {link:0.00} m).");
@@ -861,23 +863,24 @@ public class CarbineController : MonoBehaviour
         holdRot = Quaternion.identity;
         if (_carbineSurface == null || !_carbineSurface.HoldsReady) return false;
 
-        Transform st = _carbineSurface.transform;
-        var holds = _carbineSurface.Holds;
+        HoldSpatialGrid grid = _carbineSurface.Grid;
+        grid.Query(center, reattachReach, _nearbyHolds);
         float best = reattachReach * reattachReach;
         int bestIndex = -1;
-        for (int i = 0; i < holds.Count; i++)
+        for (int k = 0; k < _nearbyHolds.Count; k++)
         {
+            int i = _nearbyHolds[k];
             if (_reachable != null && i < _reachable.Length && !_reachable[i]) continue;
 
-            float d2 = (st.TransformPoint(holds[i].LocalPosition) - center).sqrMagnitude;
+            float d2 = (grid.WorldPosition(i) - center).sqrMagnitude;
             if (d2 >= best) continue;
             best = d2;
             bestIndex = i;
         }
         if (bestIndex < 0) return false;
 
-        holdPos = st.TransformPoint(holds[bestIndex].LocalPosition);
-        holdRot = st.rotation * holds[bestIndex].LocalRotation;
+        holdPos = grid.WorldPosition(bestIndex);
+        holdRot = grid.WorldRotation(bestIndex);
         return true;
     }
 

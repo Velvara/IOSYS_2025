@@ -55,6 +55,23 @@ namespace Game.Climbing
         public float SearchRadius => searchRadius;
         public IReadOnlyList<ClimbHoldData> Holds => _holds;
         public bool HoldsReady => _holdsReady;
+
+        // Cell size ≈ the climber's hand reach, the most common query radius.
+        private const float GridCellSize = 0.8f;
+        private HoldSpatialGrid _grid;
+
+        /// <summary>The spatial index every runtime hold query goes through (null until holds are ready).
+        /// Cached; rebuilt only when the hold set or the surface's scale changes.</summary>
+        public HoldSpatialGrid Grid
+        {
+            get
+            {
+                if (!_holdsReady) return null;
+                if (_grid == null || !_grid.IsValidFor(transform))
+                    _grid = new HoldSpatialGrid(_holds, transform, GridCellSize);
+                return _grid;
+            }
+        }
         /// <summary>Authored = parsed/baked cliff; Procedural = pushed at runtime (e.g. a Flora trunk).</summary>
         public ClimbHoldSource Source => _source;
 
@@ -109,6 +126,7 @@ namespace Game.Climbing
                 _holds = holdData.holds;
                 _holdsReady = true;
                 _source = ClimbHoldSource.Authored;
+                _ = Grid;   // build the index at load, not on the first grab
             }
         }
 
@@ -121,6 +139,7 @@ namespace Game.Climbing
             _holds = holds ?? System.Array.Empty<ClimbHoldData>();
             _holdsReady = _holds.Count > 0;
             _source = ClimbHoldSource.Procedural;
+            _grid = null;   // new hold set → re-index on next use
         }
 
 #if UNITY_EDITOR

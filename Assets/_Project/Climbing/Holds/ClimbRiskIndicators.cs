@@ -44,6 +44,7 @@ namespace Game.Climbing
         private readonly List<ClimbableSurface> _surfaces = new List<ClimbableSurface>();
         private float _refreshTimer;
         private bool _warnedCap;
+        private readonly List<int> _nearby = new List<int>(512);
 
         private static readonly Vector2 UV0 = new Vector2(0f, 0f);
         private static readonly Vector2 UV1 = new Vector2(0f, 1f);
@@ -111,7 +112,6 @@ namespace Game.Climbing
             Vector3 r = _cam.right * (_cfg.IndicatorSize * 0.5f);
             Vector3 u = _cam.up * (_cfg.IndicatorSize * 0.5f);
             float range = Mathf.Max(0.01f, _cfg.IndicatorRange);
-            float r2 = range * range;
             float offset = _cfg.SurfaceOffset;
             bool drawUnpainted = _cfg.DrawUnpainted;
             int maxIndicators = _cfg.MaxIndicators;
@@ -123,18 +123,16 @@ namespace Game.Climbing
             {
                 ClimbableSurface s = _surfaces[si];
                 if (s == null || !s.HoldsReady) continue;
-                var holds = s.Holds;
-                Transform st = s.transform;
-                Quaternion sr = st.rotation;
+                HoldSpatialGrid grid = s.Grid;
+                grid.Query(center, range, _nearby);   // only holds inside the ring
 
-                for (int i = 0; i < holds.Count; i++)
+                for (int k = 0; k < _nearby.Count; k++)
                 {
-                    Vector3 wp = st.TransformPoint(holds[i].LocalPosition);
+                    int i = _nearby[k];
+                    Vector3 wp = grid.WorldPosition(i);
                     Vector3 toHold = wp - center;
                     float d2 = toHold.sqrMagnitude;
-                    if (d2 > r2) continue;                                  // outside the ring — nothing drawn
-
-                    Vector3 normal = (sr * holds[i].LocalRotation) * Vector3.forward;
+                    Vector3 normal = grid.WorldNormal(i);
                     if (Vector3.Dot(normal, camPos - wp) <= 0f) continue;   // hold faces away — cull the far side
 
                     ClimbRiskClass raw = s.RiskClassOf(i);

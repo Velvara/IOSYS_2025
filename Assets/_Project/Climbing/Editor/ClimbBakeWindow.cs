@@ -214,7 +214,8 @@ namespace Game.Climbing.Editor
         /// <summary>
         /// The mesh(es) to bake for one surface. Combine off = the single resolved bake mesh (authored-cliff
         /// flow). Combine on = every readable MeshFilter under the surface (kit-bash cluster). Warns for each
-        /// unreadable/empty mesh and returns an empty list (with a warning) if nothing bakeable remains.
+        /// unreadable mesh THAT WOULD ACTUALLY BE BAKED (the visual pieces of an EditorOnly cluster are
+        /// filtered out first) and returns an empty list (with a warning) if nothing bakeable remains.
         /// </summary>
         private List<MeshFilter> GatherBakeMeshes(ClimbableSurface surface)
         {
@@ -238,11 +239,23 @@ namespace Game.Climbing.Editor
             // surface is tagged EditorOnly, ONLY those are baked (they're the dedicated hold-creator meshes —
             // stripped from builds; disable their renderers). With no EditorOnly pieces, every readable
             // MeshFilter bakes (visual = bake, the simple flow).
-            int skipped = 0;
-            var editorOnly = new List<MeshFilter>();
+            // Two passes on purpose: decide WHICH pieces bake before validating Read/Write, so a
+            // kit-bash whose visual meshes are (correctly) non-readable doesn't drown the console in
+            // warnings about pieces that were never going to be parsed.
+            var candidates = new List<MeshFilter>();
+            int editorOnlyCount = 0;
             foreach (MeshFilter mf in surface.GetComponentsInChildren<MeshFilter>(true))
             {
                 if (mf == null || mf.sharedMesh == null) continue;
+                candidates.Add(mf);
+                if (mf.gameObject.CompareTag("EditorOnly")) editorOnlyCount++;
+            }
+
+            bool editorOnlyFlow = editorOnlyCount > 0;
+            int skipped = 0;
+            foreach (MeshFilter mf in candidates)
+            {
+                if (editorOnlyFlow && !mf.gameObject.CompareTag("EditorOnly")) continue;   // visual piece — not baked
                 if (!mf.sharedMesh.isReadable)
                 {
                     Debug.LogWarning($"[ClimbBake] '{surface.name}' → piece '{mf.name}' mesh '{mf.sharedMesh.name}' " +
@@ -250,14 +263,17 @@ namespace Game.Climbing.Editor
                     skipped++;
                     continue;
                 }
-                if (mf.gameObject.CompareTag("EditorOnly")) editorOnly.Add(mf);
                 result.Add(mf);
             }
-            if (editorOnly.Count > 0)
+
+            if (editorOnlyFlow)
             {
-                Debug.Log($"[ClimbBake] '{surface.name}' — using {editorOnly.Count} EditorOnly bake piece(s), " +
-                          $"ignoring {result.Count - editorOnly.Count} visual piece(s).", surface);
-                return editorOnly;
+                Debug.Log($"[ClimbBake] '{surface.name}' — using {result.Count} EditorOnly bake piece(s), " +
+                          $"ignoring {candidates.Count - editorOnlyCount} visual piece(s).", surface);
+                if (result.Count == 0)
+                    Debug.LogWarning($"[ClimbBake] '{surface.name}' has no readable EditorOnly bake piece " +
+                                     $"({skipped} skipped for Read/Write). Skipped.", surface);
+                return result;
             }
             if (result.Count == 0)
                 Debug.LogWarning($"[ClimbBake] '{surface.name}' has no readable child MeshFilter to combine " +
@@ -328,7 +344,7 @@ namespace Game.Climbing.Editor
                     for (int i = 0; i < holds.Count; i++)
                     {
                         Vector3 p = st.TransformPoint(holds[i].LocalPosition);
-                        Vector3 n = (st.rotation * holds[i].LocalRotation) * Vector3.forward;
+                        Vector3 n = st.rotation * holds[i].LocalNormal;   // the REAL normal: on overhangs the grip dir points into rock
                         Vector3 t = Vector3.Cross(n, Vector3.up);
                         if (t.sqrMagnitude < 1e-4f) t = Vector3.Cross(n, Vector3.right);
                         t.Normalize();

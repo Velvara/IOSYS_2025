@@ -9,20 +9,25 @@ namespace Game.Climbing
 {
     /// <summary>
     /// The climbing subsystem brain. Lives on the player root, owns the procedural pieces
-    /// (<see cref="EffectorRig"/>, <see cref="OscillatorBank"/>, <see cref="TwoMassPendulum"/>), and
+    /// (<see cref="EffectorRig"/>, <see cref="TwoMassPendulum"/>, the climb camera), and
     /// takes the body over through the PlayerV2 seam: <see cref="IControlLock.RequestExternalControl"/>
     /// → FSM enters ExternalControlState (locomotion relinquished, look frozen, locomotion animator
     /// zeroed); climbing then re-enables free-look and drives the transform + FinalIK directly.
     ///
     /// PARTIAL CLASS — one state machine split across files by subsystem (ALL fields live HERE, so
     /// the inspector layout and serialized data are untouched):
-    ///   ClimbController.cs            lifecycle: fields, setup, input, Update, candidate scan, grab/release
-    ///   ClimbController.Traversal.cs  hand-over-hand stepping, brachiation, hold queries
+    ///   ClimbController.cs            fields, setup, input, Update, candidate scan, grab/release
+    ///   ClimbController.Phases.cs     the state machine: which phase is active, and what leaving one releases
+    ///   ClimbController.Body.cs       floor safety, slide landings, following a moving surface
+    ///   ClimbController.HoldSearch.cs which hold a hand takes: rules, scoring, hand variety
+    ///   ClimbController.Traversal.cs  hand-over-hand stepping, brachiation
     ///   ClimbController.Feet.cs       animated-legs smear/lock + procedural foot stepping, knee bends
     ///   ClimbController.BodyPose.cs   body orientation/position, pendulum, standoff, spine/head, grip offsets
-    ///   ClimbController.PeekJump.cs   BracedReady peek, jump-off, arc camera, trajectory preview
+    ///   ClimbController.PeekJump.cs   BracedReady peek, jump-off, trajectory preview
+    ///   ClimbController.Camera.cs     peek orbit, parked jump view, camera collision
     ///   ClimbController.Mantle.cs     reach-top mantle + get-up, reach-bottom step-off
     ///   ClimbController.Slide.cs      entry slide (falling grab on FREE surfaces), attach prompt, enter animation
+    ///   ClimbController.Slip.cs       failed grip roll: slide + Use-QTE
     ///
     /// Runs after PlayerController (DefaultExecutionOrder) so the free-look re-enable sticks the same
     /// frame the FSM freezes look on entry.
@@ -89,6 +94,28 @@ namespace Game.Climbing
         [Tooltip("After a traversal search finds NO reachable hold (stuck against a dead end), wait this long before searching again — avoids rescanning every hold every frame while the input stays held.")]
         [SerializeField] private float traverseRetryInterval = 0.15f;
 
+        [Header("Inner Corners")]
+        [Tooltip("Let hands step across an INNER corner (walls folding toward the climber) onto the other wall. Outer corners and the far side of thin walls stay blocked by facingCoherence.")]
+        [SerializeField] private bool allowInnerCorners = true;
+        [Tooltip("Sharpest inner corner that can be crossed, as the dot between the two walls' normals: 0 = 90° corner, −0.5 = walls meeting at 60°. Lower allows tighter corners.")]
+        [Range(-1f, 0.35f)]
+        [SerializeField] private float innerCornerMinDot = -0.6f;
+        [Tooltip("The line between the two holds of a corner step is checked for obstacles this far off the surface.")]
+        [SerializeField] private float cornerSightOffset = 0.12f;
+
+        [Header("Hand Variety (breaks up straight lanes on regular hold grids)")]
+        [Tooltip("Off = always take the hold nearest to the ideal step (fully predictable).")]
+        [SerializeField] private bool enableHandVariety = true;
+        [Tooltip("How strongly a hand avoids repeating its recent step directions. A preference, not a ban: a repeat is still taken when nothing else is valid. All three weights are in hold spacings — 1 = worth going one hold further from the ideal.")]
+        [Range(0f, 3f)]
+        [SerializeField] private float handRepeatPenalty = 1.6f;
+        [Tooltip("Pulls a hand back toward its lane after it has wandered sideways, so varied steps don't drift off course.")]
+        [Range(0f, 2f)]
+        [SerializeField] private float handLanePull = 0.25f;
+        [Tooltip("Random spread added to the choice. Never picks a riskier hold (risk paint) than the predictable choice would have.")]
+        [Range(0f, 2f)]
+        [SerializeField] private float handRandomness = 0.6f;
+
         [Header("Detection")]
         [Tooltip("Layers searched for climbable colliders.")]
         [SerializeField] private LayerMask climbableLayers = ~0;
@@ -125,6 +152,8 @@ namespace Game.Climbing
         [SerializeField] private float slideWallProbe = 1.2f;
         [Tooltip("Height above the player root of the feet-wall probe at slide end: wall there = braced entry; air (hands-only, e.g. the bottom lip of a wall) = free-hang entry, held until the feet find wall.")]
         [SerializeField] private float slideFeetProbeHeight = 0.35f;
+        [Tooltip("Sliding or slipping into the GROUND faster than this (m/s) turns into a ragdoll from the current position; at or below it the character just lands and returns to normal movement. slipSpeed below this = slips always land cleanly.")]
+        [SerializeField] private float slideRagdollSpeed = 6f;
         [Tooltip("Optional particle systems (e.g. on the hands, world-space distance emission) played while sliding: Play on slide start, Stop (emission only) at slide end — live particles fade out naturally. PERF TIP: set each system's main-module Stop Action to Disable so the GameObject deactivates itself once the last particle dies; this code re-activates it on the next slide.")]
         [SerializeField] private ParticleSystem[] slideParticles;
 
@@ -264,6 +293,20 @@ namespace Game.Climbing
         [SerializeField] private float jumpCamFallRelease = 2f;
         [Tooltip("Seconds the parked jump camera takes to TURN from the arc's look-at (the trajectory midpoint) onto the character when the jump starts — eases the snap on the Jump press.")]
         [SerializeField] private float jumpCamTurnDuration = 0.5f;
+
+        [Header("Climb Camera Collision")]
+        [Tooltip("Keep the peek camera out of geometry: the point it orbits stays put and the radius shrinks until it is clear.")]
+        [SerializeField] private bool enableCameraCollision = true;
+        [Tooltip("Layers the camera collides with. The player's own layer and anything carried are always ignored.")]
+        [SerializeField] private LayerMask cameraCollisionMask = ~0;
+        [Tooltip("Size of the camera for collision. Raise it if the near clip plane still cuts into walls.")]
+        [SerializeField] private float cameraCollisionRadius = 0.25f;
+        [Tooltip("The radius never shrinks below this. On the way down to it the camera moves toward the character's shoulder, in proportion to the radius lost, and sits there once the limit is reached.")]
+        [SerializeField] private float cameraMinRadius = 0.5f;
+        [Tooltip("Shoulder spot: horizontal distance from the character's center. Raise it if the camera clips into the character.")]
+        [SerializeField] private float cameraShoulderDistance = 0.6f;
+        [Tooltip("Shoulder spot: height above the chest (detectHeightOffset).")]
+        [SerializeField] private float cameraShoulderHeight = 0.5f;
 
         [Header("Climb Jump-Off (Jump from BracedReady)")]
         [Tooltip("Outward (away-from-wall) launch speed of the jump-off (decaying horizontal, blends to normal air control).")]
@@ -503,13 +546,11 @@ namespace Game.Climbing
 
         // -- Owned subsystems --
         private EffectorRig _rig;
-        private OscillatorBank _oscillators;
         private TwoMassPendulum _pendulum;
+        private ClimbCamera _camera;
 
-        private bool _isClimbing;
-        public bool IsClimbing => _isClimbing;
         /// <summary>The surface currently being climbed (null when not climbing). Read <c>.Source</c> to tell a Flora trunk (Procedural) from a parsed cliff (Authored).</summary>
-        public ClimbableSurface CurrentSurface => _isClimbing ? _currentSurface : null;
+        public ClimbableSurface CurrentSurface => IsClimbing ? _currentSurface : null;
 
         /// <summary>Max distance a hand may step to a new hold — the natural "adjacency" radius for
         /// hold-graph tools (e.g. the carbine tether's geodesic reach): two holds within this are one
@@ -517,7 +558,7 @@ namespace Game.Climbing
         public float MaxStepReach => maxStepReach;
 
         /// <summary>Minimum outward-normal dot for a hold to count as "the same face" during traversal.
-        /// Reused by hold-graph tools to keep a geodesic path on one face (no wrapping around corners).</summary>
+        /// Reused by hold-graph tools together with <see cref="InnerCornerMinDot"/>.</summary>
         public float FacingCoherence => facingCoherence;
 
         /// <summary>Raised when the climb genuinely ENDS and control returns to locomotion: a wall release
@@ -562,9 +603,7 @@ namespace Game.Climbing
         {
             pos = default;
             rot = Quaternion.identity;
-            if (!_isClimbing || _releasing || _sliding || _slipping || _handsPending ||
-                _mantling || _gettingUp || _climbJumping || !_rHandAttached)
-                return false;
+            if ((_phase != Phase.Climbing && _phase != Phase.BracedReady) || !_rHandAttached) return false;
 
             pos = _rig.GetCurrentPosition(ClimbEffector.RightHand);
             rot = _rhOutward.sqrMagnitude > 1e-4f
@@ -577,31 +616,29 @@ namespace Game.Climbing
         private bool _hasCandidate;
         private Vector3 _candidatePos;
         private Quaternion _candidateRot;
+        private int _candidateHold = -1;
         private ClimbableSurface _candidateSurface;
         private readonly Collider[] _candidateHits = new Collider[16];   // non-alloc overlap buffer
+        private readonly ClimbableSurface[] _candidateSurfaces = new ClimbableSurface[16];   // surfaces already scanned this pass
         private float _candidateScanTimer;
 
-        // -- Cached "no climbable hold above the hands" (AtSurfaceTop is O(all holds) — only recompute
+        // -- Cached "no climbable hold above the hands" (only recompute
         //    when the hands actually change, i.e. when a step starts or settles) --
         private bool _atTopCache;
         private bool _atTopDirty = true;
         private bool _wasAnyMoving;
 
         // -- Climb lifecycle --
-        private bool _releasing;
         private float _masterWeightTarget;
 
         // -- Entry slide (falling grab on a FREE surface: the body rides the wall down before the hands attach) --
-        private bool _sliding;
         private float _slideElapsed;
         private float _slideTotalDist;         // from slideDistanceByVelocity(entry speed)
         private float _slideDistSoFar;         // distance already applied
         private float _slideSpeed;             // current m/s — handed back to the motor if the slide ends in a fall
+        private float _slideEntrySpeed;        // fall speed (m/s) the slide was entered with
         private bool _slideBraking;            // Use currently held — this frame advances at brakeSpeedFactor
         private float _slideBasePos;           // un-braked curve position (per-frame integration reference)
-        private bool _handsPending;            // slide stopped, holds found but NOT attached — hands stay animation-driven until input
-        private Vector3 _pendingRightPos;      // remembered right-hand hold for the deferred reach (Jump path)
-        private Quaternion _pendingRightRot = Quaternion.identity;
         private bool _rHandAttached = true;    // per-limb lazy attach after a slide: a hand keeps following the
         private bool _lHandAttached = true;    // animation (effector weight 0) until ITS first step targets a hold
         private Vector3 _attachPinPos;         // reach attach: the slide's stop position — body held HERE until the first hand step
@@ -614,7 +651,6 @@ namespace Game.Climbing
 
         // -- Slip (failed grip roll on a hand step: the body slides down the wall; Use inside the
         //    prompt window recovers into the slide-stop pin, anything else falls) --
-        private bool _slipping;
         private float _slipElapsed;
         private float _slipDistSoFar;
         private float _slipPromptTime;         // seconds into the slip when the prompt appears
@@ -638,14 +674,13 @@ namespace Game.Climbing
         private bool _promptOnCharacter;       // parented to the body for the slide's brake window
 
         // -- Mantle / reach-top (scripted body move onto the ledge, finalized by OnMantleComplete) --
-        private bool _mantling;
         private float _mantleTimer;
         private Vector3 _mantleStart, _mantleTarget;
         private Quaternion _mantleStartRot = Quaternion.identity, _mantleTargetRot = Quaternion.identity;
         private Vector3 _mantleUpAxis = Vector3.up, _mantleFwdAxis = Vector3.forward;
         private float _mantleUpDist, _mantleFwdDist;   // signed vertical + horizontal legs of the start→landing move
-        private bool _gettingUp;                       // post-mantle: cross-fading the climb pose out to standing
-        private float _getupTimer;
+        private float _getupTimer;                     // post-mantle: cross-fading the climb pose out to standing
+        private bool _bottomArmed;                     // this climb has been clear of the ground → may auto step off
         private float _regrabCooldownTimer;
 
         // -- Cancel button: tap = cancel BracedReady, hold ≥ climbReleaseHoldTime = release the climb --
@@ -654,41 +689,20 @@ namespace Game.Climbing
         private bool _cancelWasPressed;
 
         // -- BracedReady (Jump peek sub-state) --
-        private enum ClimbMode { Climbing, BracedReady }
-        private ClimbMode _mode = ClimbMode.Climbing;
         private int _readySign;             // +1 = LEFT hand released (turn left); -1 = RIGHT hand released (turn right)
         private float _readyT;              // 0 = squared (climbing), 1 = fully turned into BracedReady
         private bool _readyReturning;       // easing _readyT back to 0 (return to climbing OR un-turn for a side-swap)
         private bool _pendingSwap;          // the un-turn is a side-swap → flip side + re-peek at _readyT==0
         private bool _pendulumFrozen;       // body pendulum held at rest (BracedReady)
-        private bool _cameraOverridden;     // climb owns the camera (rig frozen) — arc peek or jump-hold
-        // -- BracedReady jump-arc orbit camera (drives the brain's output camera from the after-brain event) --
-        private bool _arcActive;            // peek arc engaged
-        private float _arcAngle;            // 0..180 along the arc (0/180 = the two peek sides, 90 = down the jump line)
-        private float _arcBlend;            // 0 = free-look, 1 = full arc
-        private Vector3 _arcCenter;         // trajectory-midpoint (horizontal, y=0)
-        private float _arcRadius, _arcInitialY, _arcFarY;
-        private Vector3 _arcWallDir = Vector3.right, _arcJumpDir = Vector3.forward, _arcLookAt;
-        private Vector3 _ellipseMid;        // ellipse mode: the swap curve's crossing point (jump end − pullback, height-corrected)
-        private bool _jumpCamHold;          // jump/airborne: camera parked at its arc spot, turning to track the character
-        private Vector3 _jumpCamPos;        // the parked world position (captured at BeginClimbJump)
-        private Quaternion _jumpCamFromRot = Quaternion.identity;   // rotation at the Jump press (arc look-at)
-        private float _jumpCamTurnT = 1f;   // 0→1 ease from the arc look-at onto the character
-        private bool _reattachBlend;        // easing Camera.main back to free-look after exit/reattach
-        private float _reattachT;
-        private Vector3 _reattachFromPos;
-        private Quaternion _reattachFromRot = Quaternion.identity;
 
         // -- Climb jump-off (from BracedReady) --
-        private bool _climbJumping;         // wind-up: squaring up + ClimbJump clip, IK still pinned, awaiting leave-wall
-        private bool _jumpAirborne;         // post-launch: airborne, holding ClimbJump's last frame + camera, fading IK out
         private float _jumpStartY;          // body Y at launch (for the fall-distance → ragdoll check)
         private Quaternion _jumpTurnFrom = Quaternion.identity, _jumpTurnTo = Quaternion.identity;
         private float _jumpTurnT = 1f;      // 0→1 over jumpTurnDuration; the post-jump 180° turn to face the jump
         private bool _jumpReattachBlocked;  // can't re-grab until the post-jump turn completes
         private float _jumpTimer;
         private Vector3 _jumpOutwardDir = Vector3.forward;
-        private Vector3 _bracedReadyJumpDir = Vector3.forward;   // wall-perpendicular launch dir, cast at peek ENTER (pre-turn); reused by the jump + trajectory + arc
+        private Vector3 _bracedReadyJumpDir = Vector3.forward;   // wall-perpendicular launch dir, cast at peek ENTER (pre-turn); reused by the jump + trajectory + camera orbit
         private Vector3 _bracedReadyJumpHit = Vector3.zero;      // wall-ray HIT point = arc "initial point"
         private Vector3[] _trajPoints;      // reused buffer for the predicted-arc preview
         private float _useBufferTimer;      // buffered Use press (airborne wall-catch)
@@ -698,7 +712,15 @@ namespace Game.Climbing
         private Vector3 _lhOutward = Vector3.forward;  // outward normal of the left-hand hold
         private Vector3 _rhUp = Vector3.up;            // up (≈ trunk axis toward the tip) of the right-hand hold
         private Vector3 _lhUp = Vector3.up;            // up (≈ trunk axis toward the tip) of the left-hand hold
+        private Vector3 _rhNormal = Vector3.forward;   // TRUE surface normals at the hands (tilt with overhangs)
+        private Vector3 _lhNormal = Vector3.forward;
+        private int _rhHold = -1, _lhHold = -1;        // hold index each hand is on (−1 = posed off any hold)
         private ClimbableSurface _currentSurface;     // surface being climbed
+        private Vector3 _surfacePos;                  // its pose last frame (moving-surface tracking)
+        private Quaternion _surfaceRot = Quaternion.identity;
+        private float _latchedStick;                  // side the stick is held to (−1/0/+1)
+        private float _lateralSign;                   // which wall direction that means; 0 = decide on the next step
+        private bool _lastStepRight;                  // hand that stepped last (level hands take turns)
         private float _moveCooldown;
 
         // -- Feet (per-foot IK weight, faded plant↔dangle; one-at-a-time step gate; current hold index) --
@@ -725,8 +747,7 @@ namespace Game.Climbing
             _cameraRig = GetComponentInParent<PlayerCameraRig>();
             _input = GetComponentInParent<InputHandler>();
             _playerInput = GetComponentInParent<PlayerInput>();
-            _mainCam = Camera.main;
-            if (_mainCam != null) _cam = _mainCam.transform;
+            ResolveCamera();
 
             _animator = GetComponentInParent<Animator>();
             if (_animator != null)
@@ -760,9 +781,15 @@ namespace Game.Climbing
             if (_playerInput == null)
                 Debug.LogWarning("[ClimbController] No PlayerInput found — Use/Cancel climb inputs won't work (debug key still does).");
 
-            _oscillators = new OscillatorBank();
+            _camera = new ClimbCamera(this);
             _pendulum = new TwoMassPendulum();
             if (ik != null) _rig = new EffectorRig(ik, effectorEase);
+        }
+
+        private void ResolveCamera()
+        {
+            _mainCam = Camera.main;
+            _cam = _mainCam != null ? _mainCam.transform : null;
         }
 
         // FBBIK is only needed while climbing: a full-body solve every idle frame costs CPU and its
@@ -807,7 +834,7 @@ namespace Game.Climbing
             // Drive the climb camera override AFTER the CinemachineBrain writes the transform (the brain updates
             // via a PlayerLoop insertion that runs after MonoBehaviour.LateUpdate, so a LateUpdate write gets
             // re-damped back toward free-look). This event fires right after the brain — our write is final.
-            CinemachineCore.CameraUpdatedEvent.AddListener(OnCameraUpdated);
+            CinemachineCore.CameraUpdatedEvent.AddListener(_camera.OnCameraUpdated);
 
             // Climb-specific inputs straight off PlayerInput (InputHandler is locomotion-only).
             //   Use   = grab a wall when free (the rope system handles Use-near-rope while climbing).
@@ -838,7 +865,7 @@ namespace Game.Climbing
                 _smearHooked = false;
             }
 
-            CinemachineCore.CameraUpdatedEvent.RemoveListener(OnCameraUpdated);
+            CinemachineCore.CameraUpdatedEvent.RemoveListener(_camera.OnCameraUpdated);
 
             if (_playerInput != null && _playerInput.actions != null)
             {
@@ -857,37 +884,32 @@ namespace Game.Climbing
         /// (Use-near-a-rope hands the body off into rappel) — nothing to do here.</summary>
         private void OnUseInput(InputAction.CallbackContext ctx)
         {
-            if (_slipping) { OnSlipUsePressed(); return; }   // the slip QTE owns Use (a performed callback is always a FRESH press)
-            if (_isClimbing) { if (logClimbEvents) Debug.Log("[ClimbDiag] Use ignored — already climbing."); return; }                        // BracedReady is on Jump now; rope handoff is RopeController's
-            if (_input != null && _input.AimHeld) { if (logClimbEvents) Debug.Log("[ClimbDiag] Use ignored — AimHeld (tool fires)."); return; }   // Use fires a tool while aiming — don't also grab
-            if (_ragdoll != null && _ragdoll.IsRagdolled) { if (logClimbEvents) Debug.Log("[ClimbDiag] Use ignored — ragdolled."); return; }   // that press is the ragdoll recovery, not a grab
+            if (_phase == Phase.Slipping) { OnSlipUsePressed(); return; }   // the slip QTE owns Use (a performed callback is always a FRESH press)
+            if (IsClimbing) return;   // BracedReady is on Jump now; rope handoff is RopeController's
+            if (_input != null && _input.AimHeld) return;   // Use fires a tool while aiming — don't also grab
+            if (_ragdoll != null && _ragdoll.IsRagdolled) return;   // that press is the ragdoll recovery, not a grab
             _useBufferTimer = useBufferTime;                // buffered: Update grabs when a candidate is in reach (incl. mid-jump catch)
-            if (logClimbEvents) Debug.Log("[ClimbDiag] Use pressed — buffered; waiting for a candidate in reach.");
         }
 
         /// <summary>Jump: enter BracedReady from a braced climb; press again in BracedReady to launch the
         /// jump-off (wind-up → ClimbJump clip → leave-wall event → launch).</summary>
         private void OnJumpInput(InputAction.CallbackContext ctx)
         {
-            if (!_isClimbing || _releasing || _mantling || _gettingUp || _sliding || _slipping) return;
-
-            // Post-slide dormant hang: one Jump press attaches both hands AND enters the peek — the
-            // hands finish their reach while the BracedReady turn eases in (the peek only needs the
-            // wall ray + hand-average, and the loosened-hand offset rides the tweening effector).
-            if (_handsPending)
+            switch (_phase)
             {
-                BeginDeferredReach();
-                if (!_freeHang && !_climbJumping) EnterBracedReady();
-                return;
-            }
-
-            if (_mode == ClimbMode.BracedReady)
-            {
-                if (!_climbJumping) BeginClimbJump();        // second press → launch
-            }
-            else if (!_freeHang && !_climbJumping)
-            {
-                EnterBracedReady();                          // braced → peek/aim
+                // Post-slide dormant hang: one Jump press attaches both hands AND enters the peek — the
+                // hands finish their reach while the BracedReady turn eases in (the peek only needs the
+                // wall ray + hand-average, and the loosened-hand offset rides the tweening effector).
+                case Phase.Dormant:
+                    BeginDeferredReach();
+                    if (!_freeHang) EnterBracedReady();
+                    break;
+                case Phase.Climbing:
+                    if (!_freeHang) EnterBracedReady();      // braced → peek/aim
+                    break;
+                case Phase.BracedReady:
+                    BeginClimbJump();                        // second press → launch
+                    break;
             }
         }
 
@@ -895,8 +917,7 @@ namespace Game.Climbing
         /// climbReleaseHoldTime releases the climb entirely from any climbing state.</summary>
         private void TickCancelInput(float dt)
         {
-            if (_cancelAction == null || !_isClimbing || _sliding || _slipping ||
-                _releasing || _mantling || _gettingUp || _climbJumping || _jumpAirborne)
+            if (_cancelAction == null || !OnHolds)
             {
                 _cancelHoldTimer = 0f;
                 _cancelWasPressed = false;
@@ -922,7 +943,7 @@ namespace Game.Climbing
                 // detaches on it (so from a peek it takes a second tap: cancel peek, then detach).
                 if (_cancelWasPressed && _cancelHoldTimer < climbReleaseHoldTime)
                 {
-                    if (_mode == ClimbMode.BracedReady && !_readyReturning)
+                    if (_phase == Phase.BracedReady && !_readyReturning)
                         _readyReturning = true;
                     else
                         CancelTapped?.Invoke();
@@ -935,11 +956,10 @@ namespace Game.Climbing
         /// <summary>Immediately releases the climb (external control returned THIS frame) for a handoff to
         /// another system — the rope system taking the body over into rappel. Unlike Cancel/BeginRelease
         /// this doesn't fade or reset velocity; the taking-over system repositions the body. Returns false
-        /// if the climb can't be released right now (a scripted mantle/jump is running).</summary>
+        /// if the climb can't be released right now (a scripted mantle/jump, a slide or a slip is running).</summary>
         public bool ReleaseForHandoff()
         {
-            if (!_isClimbing || _releasing || _mantling || _gettingUp || _climbJumping || _jumpAirborne || _sliding)
-                return false;
+            if (!OnHolds) return false;
             _rig?.SetMasterWeight(0f);
             FinishRelease(ClimbEndKind.HandedOff);   // control released, layers zeroed, IK asleep — rappel re-enables its own IK
             return true;
@@ -955,7 +975,7 @@ namespace Game.Climbing
             TickCancelInput(Time.deltaTime);
 
             // Post-jump airborne hold: motor flies the body; hold the ClimbJump pose + camera until land/catch/fall.
-            if (_jumpAirborne) TickJumpAirborne(Time.deltaTime);
+            if (_phase == Phase.JumpAirborne) TickJumpAirborne(Time.deltaTime);
 
             // Look for a grab candidate while free (suppressed after a mantle/drop, and during the post-jump
             // turn). Throttled to candidateScanHz — but scanned every frame while a buffered Use press or the
@@ -964,14 +984,14 @@ namespace Game.Climbing
             // rappel from a climb) — otherwise a Use press meant to detach the rope could re-grab a
             // nearby climbable. The post-jump airborne window has already released external control, so
             // the mid-jump wall catch is unaffected.
-            bool otherSystemOwnsBody = _controlLock != null && _controlLock.IsExternalControlActive && !_isClimbing;
-            if (!_isClimbing && !otherSystemOwnsBody && _regrabCooldownTimer <= 0f && !_jumpReattachBlocked &&
+            bool otherSystemOwnsBody = _controlLock != null && _controlLock.IsExternalControlActive && !IsClimbing;
+            if (!IsClimbing && !otherSystemOwnsBody && _regrabCooldownTimer <= 0f && !_jumpReattachBlocked &&
                 (_ragdoll == null || !_ragdoll.IsRagdolled))
             {
                 _candidateScanTimer -= Time.deltaTime;
                 // Also every frame while a candidate is LIVE: the attach prompt sits on the candidate
                 // and must track it frame-accurately (10 Hz only paces the idle discovery scan).
-                if (_useBufferTimer > 0f || _jumpAirborne || _hasCandidate || _candidateScanTimer <= 0f)
+                if (_useBufferTimer > 0f || _phase == Phase.JumpAirborne || _hasCandidate || _candidateScanTimer <= 0f)
                 {
                     _hasCandidate = TryFindCandidate(out _candidatePos, out _candidateRot, out _candidateSurface);
                     _candidateScanTimer = candidateScanHz > 0f ? 1f / candidateScanHz : 0f;
@@ -981,7 +1001,7 @@ namespace Game.Climbing
                 _hasCandidate = false;
 
             // Buffered Use → grab as soon as a candidate is in reach (real entry, or catching a wall mid-jump).
-            if (!_isClimbing && _hasCandidate && _useBufferTimer > 0f && (_input == null || !_input.AimHeld))
+            if (!IsClimbing && _hasCandidate && _useBufferTimer > 0f && (_input == null || !_input.AimHeld))
             {
                 Grab();
                 _useBufferTimer = 0f;
@@ -994,14 +1014,14 @@ namespace Game.Climbing
             if (enableDebugToggle && Keyboard.current != null &&
                 Keyboard.current[debugToggleKey].wasPressedThisFrame)
             {
-                if (_isClimbing) { if (!_releasing) BeginRelease(); }
+                if (IsClimbing) { if (OnHolds) BeginRelease(); }
                 else if (_hasCandidate) Grab();
             }
 
-            if (_isClimbing) TickClimb(Time.deltaTime);
+            if (IsClimbing) TickClimb(Time.deltaTime);
 
             // Jump-arc preview — only while peeking (BracedReady, not mid-jump).
-            if (showTrajectory && peekTrajectoryLine != null && _isClimbing && _mode == ClimbMode.BracedReady && !_climbJumping)
+            if (showTrajectory && peekTrajectoryLine != null && _phase == Phase.BracedReady)
                 UpdateTrajectory();
             else
                 HideTrajectory();
@@ -1009,69 +1029,53 @@ namespace Game.Climbing
 
         /// <summary>
         /// Finds the best grab hold near the chest: nearest hold within reach, on a wall-like surface
-        /// (normal not too vertical) that the character roughly faces. Placeholder spatial query —
-        /// iterates each nearby surface's holds directly; the HoldStreamer will cull these later.
+        /// (normal not too vertical) that the character roughly faces. A kit-bashed surface has many
+        /// colliders, so each surface is only searched once per pass.
         /// </summary>
         private bool TryFindCandidate(out Vector3 pos, out Quaternion rot, out ClimbableSurface surface)
         {
             pos = Vector3.zero;
             rot = Quaternion.identity;
             surface = null;
+            _candidateHold = -1;
 
             Vector3 origin = transform.position + Vector3.up * detectHeightOffset;
             int hitCount = Physics.OverlapSphereNonAlloc(origin, detectRadius, _candidateHits,
                                                          climbableLayers, QueryTriggerInteraction.Ignore);
 
-            // --- TEMP DIAGNOSTIC (remove once the grab issue is resolved) ---
-            bool diag = logClimbEvents && _useBufferTimer > 0f;
-            int dSurfaces = 0, dNoReady = 0, dOutReach = 0, dTooVertical = 0, dNotFacing = 0, dAccepted = 0;
-            float dNearest = float.MaxValue, dNearestFace = 0f;
-            var dHits = diag ? new System.Text.StringBuilder() : null;
-
+            int surfaces = 0;
             float best = float.MaxValue;
             for (int h = 0; h < hitCount; h++)
             {
-                Collider col = _candidateHits[h];
-                ClimbableSurface s = col.GetComponentInParent<ClimbableSurface>();
+                ClimbableSurface s = _candidateHits[h].GetComponentInParent<ClimbableSurface>();
                 _candidateHits[h] = null;   // don't pin dead colliders across scans
-                if (diag) dHits.Append($"  [{col.name}] layer={LayerMask.LayerToName(col.gameObject.layer)}({col.gameObject.layer}) climbable={(s != null ? s.name : "NONE")}\n");
-                if (s == null) continue;
-                if (!s.HoldsReady) { if (diag) dNoReady++; continue; }
-                if (diag) dSurfaces++;
+                if (s == null || System.Array.IndexOf(_candidateSurfaces, s, 0, surfaces) >= 0) continue;
+                _candidateSurfaces[surfaces++] = s;
 
-                Transform st = s.transform;
-                var holds = s.Holds;
-                for (int i = 0; i < holds.Count; i++)
+                HoldSpatialGrid grid = s.Grid;
+                if (grid == null) continue;
+                grid.Query(origin, maxReach, _nearby);
+                for (int k = 0; k < _nearby.Count; k++)
                 {
-                    Vector3 wp = st.TransformPoint(holds[i].LocalPosition);
-                    float d = Vector3.Distance(origin, wp);
-                    if (diag && d < dNearest) { dNearest = d; dNearestFace = Vector3.Angle(transform.forward, -((st.rotation * holds[i].LocalRotation) * Vector3.forward)); }
-                    if (d > maxReach) { if (diag) dOutReach++; continue; }
+                    int i = _nearby[k];
+                    Vector3 wp = grid.WorldPosition(i);
+                    float d = (wp - origin).sqrMagnitude;
                     if (d >= best) continue;
 
-                    Quaternion wr = st.rotation * holds[i].LocalRotation;
-                    Vector3 outward = wr * Vector3.forward;   // hold forward = outward grab normal
-
-                    // Reject floors/ceilings: the grab normal must be roughly horizontal.
-                    if (Vector3.Angle(outward, Vector3.up) < minWallAngle) { if (diag) dTooVertical++; continue; }
+                    Vector3 outward = grid.WorldGrip(i);
+                    // Reject floors/ceilings: the grab direction must be roughly horizontal.
+                    if (Vector3.Angle(outward, Vector3.up) < minWallAngle) continue;
                     // Must be roughly facing into the wall.
-                    if (Vector3.Angle(transform.forward, -outward) > maxGrabAngle) { if (diag) dNotFacing++; continue; }
+                    if (Vector3.Angle(transform.forward, -outward) > maxGrabAngle) continue;
 
-                    if (diag) dAccepted++;
                     best = d;
                     pos = wp;
-                    rot = wr;
+                    rot = grid.WorldRotation(i);
                     surface = s;
+                    _candidateHold = i;
                 }
             }
-
-            if (diag && surface == null)
-                Debug.Log($"[ClimbDiag] No grab. OverlapSphere colliders={hitCount}, climbableSurfaces(ready)={dSurfaces}, notReady={dNoReady}. " +
-                          $"Holds rejected: outOfReach(>{maxReach}m)={dOutReach}, tooVertical(<{minWallAngle}°)={dTooVertical}, notFacing(>{maxGrabAngle}°)={dNotFacing}. " +
-                          $"Nearest hold {(dNearest < float.MaxValue ? dNearest.ToString("0.00") + "m, facing " + dNearestFace.ToString("0") + "°" : "none")}.\n" +
-                          $"Colliders in range (climbableLayers mask):\n{dHits}");
-            // --- END DIAGNOSTIC ---
-
+            System.Array.Clear(_candidateSurfaces, 0, surfaces);
             return surface != null;
         }
 
@@ -1085,11 +1089,6 @@ namespace Game.Climbing
         }
 
         /// <summary>
-        /// Grab onto the current candidate: take the body over, then either attach immediately (snap
-        /// both hands to holds, fade FBBIK in) or — falling onto a FREE-type surface — enter the entry
-        /// slide first, attaching only where the slide stops (ClimbController.Slide.cs owns that phase).
-        /// </summary>
-        /// <summary>
         /// Grabs a KNOWN hold on demand, for a system handing the body over (the rope tether's
         /// Use-to-reattach out of a hanging ragdoll) rather than the player's own buffered Use press.
         /// The caller is responsible for the body being animatable again first — see
@@ -1098,24 +1097,30 @@ namespace Game.Climbing
         /// </summary>
         public bool TryGrabAt(ClimbableSurface surface, Vector3 holdPos, Quaternion holdRot)
         {
-            if (_isClimbing || surface == null) return false;
+            if (IsClimbing || surface == null) return false;
             _candidateSurface = surface;
             _candidatePos = holdPos;
             _candidateRot = holdRot;
+            _candidateHold = surface.Grid != null ? surface.Grid.Nearest(holdPos, 0.1f) : -1;
             _hasCandidate = false;      // consumed — don't leave a stale prompt target behind
             _useBufferTimer = 0f;
             Grab();
-            return _isClimbing;
+            return IsClimbing;
         }
 
+        /// <summary>
+        /// Grab onto the current candidate: take the body over, then either attach immediately (snap
+        /// both hands to holds, fade FBBIK in) or — falling onto a FREE-type surface — enter the entry
+        /// slide first, attaching only where the slide stops (ClimbController.Slide.cs owns that phase).
+        /// </summary>
         private void Grab()
         {
-            if (_isClimbing || _controlLock == null || _rig == null || _candidateSurface == null) return;
+            if (IsClimbing || _controlLock == null || _rig == null || _candidateSurface == null) return;
 
             // Reattaching mid-jump: blend the camera back to free-look (over the new climb). Prime the
             // free-look root to face INTO the new wall first, so the blend settles in the normal
             // braced-hang framing (behind the climber) instead of wherever the jump viewpoint left it.
-            if (_cameraOverridden)
+            if (_camera.Owned)
             {
                 // Prime free-look to face INTO the new wall through the RIG's internal yaw/pitch —
                 // writing the target transform directly gets rewritten (unfrozen) or dragged by the
@@ -1124,27 +1129,23 @@ namespace Game.Climbing
                 Vector3 intoWall = Vector3.ProjectOnPlane(-(_candidateRot * Vector3.forward), Vector3.up);
                 if (_cameraRig != null && intoWall.sqrMagnitude > 1e-4f)
                     _cameraRig.SetLookDirection(intoWall.normalized);
-                RestoreBracedReadyCamera();   // blends Camera.main back to the (primed) free-look
             }
 
-            // Take over.
+            // Take over. (Leaving the jump phase blends the camera back to the primed free-look; do it before
+            // the control request, which may freeze the look.)
+            SetPhase(Phase.Climbing);
             _controlLock.RequestExternalControl();
-            _isClimbing = true;
-            _releasing = false;
             _currentSurface = _candidateSurface;
             _moveCooldown = 0f;
-            _oscillators?.ResetAll();
+            _surfacePos = _currentSurface.transform.position;
+            _surfaceRot = _currentSurface.transform.rotation;
+            _rhHold = _lhHold = -1;
+            _latchedStick = _lateralSign = 0f;
+            _bottomArmed = false;
+            ResetHandVariety();
             _stamina?.SetClimbState(true, false);
-            _mode = ClimbMode.Climbing;
             _readyT = 0f;
-            _readyReturning = false;
-            _pendingSwap = false;
             _pendulumFrozen = false;
-            _arcActive = false;
-            _climbJumping = false;
-            _jumpAirborne = false;
-            _jumpReattachBlocked = false;
-            _jumpTurnT = 1f;
             _postSlideFreeHang = false;
             _enterLayerFloor = 0f;
             if (_animator != null) _animator.SetBool(_hIsClimbing, true);
@@ -1164,11 +1165,11 @@ namespace Game.Climbing
             }
 
             HidePrompt();
-            AttachHands(_candidatePos, _candidateRot);
+            AttachHands(_candidateHold, _candidatePos, _candidateRot);
 
             // Animator: enter the climb pose layer and pick the initial braced/free pose by orientation;
             // the ClimbEnter clip (when authored) overrides the pose state and blends into it on finish.
-            _freeHang = Vector3.Dot(AvgOutward(), Vector3.up) < freeHangEnterDot;
+            _freeHang = Vector3.Dot(AvgSurfaceNormal(), Vector3.up) < freeHangEnterDot;
             PlayPose(_freeHang, instant: true);
             PlayEnterAnim();
 
@@ -1188,7 +1189,7 @@ namespace Game.Climbing
         /// reproduce the current transform, then TWEEN to the real holds; the body follows the moving
         /// hand-average continuously and the visible hands blend in over the IK master-weight fade).
         /// </summary>
-        private void AttachHands(Vector3 rightPos, Quaternion rightRot, bool reachFromCurrent = false)
+        private void AttachHands(int rightHold, Vector3 rightPos, Quaternion rightRot, bool reachFromCurrent = false)
         {
             // The FBBIK solver sleeps while not climbing (perf + clean animation-event bone reads) — wake it.
             if (ik != null && !ik.enabled)
@@ -1205,15 +1206,12 @@ namespace Game.Climbing
             Vector3 right = Vector3.Cross(Vector3.up, intoFlat).normalized;
 
             Vector3 leftTarget = rightPos - right * shoulderWidth;
-            if (!FindHoldNear(_currentSurface, leftTarget, rightPos, out Vector3 leftPos, out Quaternion leftRot))
-            {
-                leftPos = leftTarget;        // no distinct hold nearby — place beside the right hand
-                leftRot = rightRot;
-            }
-            _rhOutward = rightOut;
-            _lhOutward = leftRot * Vector3.forward;
-            _rhUp = rightRot * Vector3.up;
-            _lhUp = leftRot * Vector3.up;
+            int leftHold = FindHoldNear(leftTarget, maxReach, rightPos, 0.2f);
+            HoldSpatialGrid grid = _currentSurface.Grid;
+            Vector3 leftPos = leftHold >= 0 ? grid.WorldPosition(leftHold) : leftTarget;   // none nearby → beside the right hand
+            Quaternion leftRot = leftHold >= 0 ? grid.WorldRotation(leftHold) : rightRot;
+            SetHandHold(true, rightHold, rightRot);
+            SetHandHold(false, leftHold, leftRot);
 
             if (reachFromCurrent)
             {
@@ -1327,9 +1325,7 @@ namespace Game.Climbing
 
         private void BeginRelease()
         {
-            if (_cameraOverridden) RestoreBracedReadyCamera();   // exiting from a peek → hand the camera back
-            _stamina?.SetPendingStaminaCost(0f);                 // a Cancel-exit from the peek never pays the cost
-            _releasing = true;
+            SetPhase(Phase.Releasing);   // from a peek this also hands back the camera and drops the announced cost
             _masterWeightTarget = 0f;
             _enterLayerFloor = 0f;   // let the layer follow the fading IK weight down
             _regrabCooldownTimer = regrabCooldown;
@@ -1343,13 +1339,8 @@ namespace Game.Climbing
         /// Defaults to a deliberate release; fall/land/handoff paths say so explicitly.</param>
         private void FinishRelease(ClimbEndKind kind = ClimbEndKind.Released)
         {
-            _isClimbing = false;
-            _releasing = false;
-            _sliding = false;                    // slide + enter-anim state never survives a release
-            _slipping = false;                   // nor a slip's
-            HideSlipPrompt();
+            SetPhase(Phase.Free);                // releases whatever the last phase owned (camera, prompts, FX, cost)
             _postSlideFreeHang = false;
-            _handsPending = false;               // drop any un-consumed deferred attach
             _rHandAttached = _lHandAttached = true;
             _attachOffsetHold = false;           // kill any live reach-attach bridge offset
             _attachOffsetT = 1f;
@@ -1357,18 +1348,8 @@ namespace Game.Climbing
             _enterFrozen = false;
             _enterLayerFloor = 0f;
             SetEnterSpeed(1f);
-            HidePrompt();                        // un-parents from the body if the slide had claimed it
-            StopSlideParticles();                // safety: a ragdoll/handoff mid-slide must not leave FX emitting
-            if (_cameraOverridden) RestoreBracedReadyCamera();   // safety: never leave the rig frozen
-            _mode = ClimbMode.Climbing;          // clear any BracedReady sub-state
             _readyT = 0f;
-            _readyReturning = false;
-            _pendingSwap = false;
             _pendulumFrozen = false;
-            _arcActive = false;
-            _climbJumping = false;
-            _jumpAirborne = false;
-            _jumpReattachBlocked = false;
             _rig.SetMasterWeight(0f);
             SetArmBendDirections(0f);            // hand the arm bend back to FBBIK's default
             SetLegBendDirections(0f);            // hand the knee bend back too
@@ -1377,7 +1358,7 @@ namespace Game.Climbing
             if (_animator != null && _climbLayerIndex >= 0) _animator.SetLayerWeight(_climbLayerIndex, 0f);
             if (_animator != null && _climbLegsLayerIndex >= 0) _animator.SetLayerWeight(_climbLegsLayerIndex, 0f);
             _stamina?.SetClimbState(false, false);
-            _stamina?.SetPendingStaminaCost(0f);      // safety: no exit path may leave the preview flashing
+            Physics.SyncTransforms();                 // the CharacterController must sweep from HERE, not its pre-climb spot
             _controlLock?.ReleaseExternalControl();   // FSM hands control back to Jump/Move/Idle
             if (ik != null) ik.enabled = false;       // solver back to sleep until the next grab
             if (logClimbEvents) Debug.Log("[ClimbController] Released — control returned.");
@@ -1392,11 +1373,9 @@ namespace Game.Climbing
         private void OnRagdollStarting()
         {
             _useBufferTimer = 0f;                    // a buffered Use press must not grab out of the ragdoll
-            if (_jumpAirborne) EndJumpAirborne();    // drop the held ClimbJump pose + parked camera
-            if (_isClimbing)
+            if (_phase == Phase.JumpAirborne) EndJumpAirborne();    // drop the held ClimbJump pose + parked camera
+            if (IsClimbing)
             {
-                _mantling = false;                   // FinishRelease doesn't clear the scripted-move flags
-                _gettingUp = false;
                 _rig?.SetMasterWeight(0f);
                 FinishRelease(ClimbEndKind.Fell);    // holds off, layers zeroed, control released, IK asleep
             }
@@ -1406,24 +1385,26 @@ namespace Game.Climbing
         private void TickClimb(float dt)
         {
             // Keep free-look on (ExternalControlState froze it on entry) — EXCEPT while the climb owns the camera
-            // (arc peek / jump-hold), where the rig is frozen and Camera.main is driven in LateUpdate.
-            if (!_cameraOverridden) _cameraRig?.SetFrozen(false);
+            // (arc peek / jump-hold), where the rig is frozen.
+            if (!_camera.Owned) _cameraRig?.SetFrozen(false);
 
             // Post-mantle get-up: cross-fade the climb pose out to the standing base idle (control still locked).
-            if (_gettingUp) { TickGetup(dt); return; }
+            if (_phase == Phase.GettingUp) { TickGetup(dt); return; }
 
             // Entry slide: the body rides the wall down with no IK and no traversal — its own tick.
-            if (_sliding) { TickSlide(dt); return; }
+            if (_phase == Phase.Sliding) { TickSlide(dt); return; }
 
             // Slip (failed grip roll): the body slides down the wall while the Use-QTE runs — own tick.
-            if (_slipping) { TickSlip(dt); return; }
+            if (_phase == Phase.Slipping) { TickSlip(dt); return; }
+
+            if (_phase != Phase.Mantling) TrackSurfaceMotion();   // hands ride a surface that moves
 
             // Fade FBBIK weight toward target (in on grab, out on release).
             float dur = _masterWeightTarget > _rig.MasterWeight ? ikFadeInDuration : ikFadeOutDuration;
             float step = dur > 0f ? dt / dur : 1f;
             _rig.SetMasterWeight(Mathf.MoveTowards(_rig.MasterWeight, _masterWeightTarget, step));
 
-            if (_mantling)
+            if (_phase == Phase.Mantling)
             {
                 // Keep the climb pose layer FULL so the ClimbUp clip plays through while the FBBIK
                 // effector weight fades the hand-pins out; the mantle owns the body transform.
@@ -1452,21 +1433,22 @@ namespace Game.Climbing
 
             ApplyGripOffset();
             SetArmBendDirections(elbowBendWeight);
-            if (!_releasing)
+            switch (_phase)
             {
-                if (_climbJumping)
-                    TickClimbJump(dt);     // jump wind-up: square up + ClimbJump clip, hands stay pinned
-                else if (_mode == ClimbMode.BracedReady)
-                    TickBracedReady(dt);   // peek: movement locked, ease the turn, fade the released hand
-                else
-                {
+                case Phase.JumpWindup:
+                    TickClimbJump(dt);     // square up + ClimbJump clip, hands stay pinned
+                    break;
+                case Phase.BracedReady:
+                    TickBracedReady(dt);   // movement locked, ease the turn, fade the released hand
+                    break;
+                case Phase.Climbing:
+                case Phase.Dormant:
                     HandleTraversal(dt);
-                    // Dormant post-slide hang: feet stay with the animation too (planting them while
-                    // the IK sleeps would pre-latch weights/holds and snap on wake).
-                    if (!_handsPending)
-                        UpdateFeet(dt);      // plant/dangle each foot for this frame's Tick
-                    UpdatePoseSwitch();
-                }
+                    // Dormant hang: feet stay with the animation too (planting them while the IK sleeps
+                    // would pre-latch weights/holds and snap on wake).
+                    if (_phase == Phase.Climbing) UpdateFeet(dt);
+                    if (OnHolds) UpdatePoseSwitch();
+                    break;
             }
             SetLegBendDirections(Mathf.Max(_lFootWeight, _rFootWeight) * kneeBendWeight);
 
@@ -1475,7 +1457,7 @@ namespace Game.Climbing
             UpdateBodyPose();
 
             // The hands changed if a step started or settled this frame — refresh the cached
-            // "at the top" answer on those transitions only (it's an O(all holds) scan).
+            // "at the top" answer on those transitions only.
             bool anyMoving = _rig.AnyMoving;
             if (anyMoving != _wasAnyMoving)
             {
@@ -1486,22 +1468,21 @@ namespace Game.Climbing
             // Trigger the mantle only AFTER UpdateBodyPose has placed the body for the current hands —
             // capturing _mantleStart before this froze a stale, pre-hand-step position, so the body snapped
             // down ~rootDownOffset at the start of the move. Now _mantleStart matches the visible body.
-            if (!_releasing && _mode == ClimbMode.Climbing && TryMantle()) return; // reached a top → top-out
-            if (!_releasing && _mode == ClimbMode.Climbing && TryReachBottom()) return; // near ground → step off
+            if (_phase == Phase.Climbing && TryMantle()) return;        // reached a top → top-out
+            if (_phase == Phase.Climbing && TryReachBottom()) return;   // near ground → step off
 
             _stamina?.SetClimbState(true, _rig.AnyMoving);
 
             // Completely drained → lose grip and drop off the wall (documented auto-tumble; mirrors the
             // rope free-hang let-go). Only from actual climbing — never mid-mantle/getup/jump/release.
-            if (_stamina != null && _stamina.CurrentStamina <= 0f &&
-                _mode == ClimbMode.Climbing && !_mantling && !_gettingUp && !_climbJumping && !_releasing)
+            if (_stamina != null && _stamina.CurrentStamina <= 0f && (_phase == Phase.Climbing || _phase == Phase.Dormant))
             {
                 if (logClimbEvents) Debug.Log("[ClimbController] Out of stamina — losing grip.");
                 LoseGripToFall();
                 return;
             }
 
-            if (_releasing && _rig.MasterWeight <= 0.001f)
+            if (_phase == Phase.Releasing && _rig.MasterWeight <= 0.001f)
                 FinishRelease();
         }
 

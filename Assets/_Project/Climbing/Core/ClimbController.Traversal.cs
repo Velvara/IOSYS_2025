@@ -3,10 +3,8 @@ using UnityEngine;
 namespace Game.Climbing
 {
     /// <summary>
-    /// ClimbController — traversal & hold queries: camera-relative braced hand-over-hand stepping,
-    /// free-hang brachiation (turn via arc-steps, then leapfrog), and the linear hold searches
-    /// (reach band / anti-cross / progress / same-face filters). The planned spatial grid /
-    /// HoldStreamer replaces the linear scans here.
+    /// ClimbController — traversal: braced hand-over-hand stepping and free-hang brachiation
+    /// (turn via arc-steps, then leapfrog). Which hold a hand takes is decided in ClimbController.HoldSearch.cs.
     /// </summary>
     public partial class ClimbController
     {
@@ -18,31 +16,27 @@ namespace Game.Climbing
         private void HandleTraversal(float dt)
         {
             if (_moveCooldown > 0f) _moveCooldown -= dt;
-            if (_input == null || _rig.AnyMoving || _moveCooldown > 0f) return;
+            if (_input == null) return;
 
             Vector2 mv = _input.MoveInput;
+            UpdateLateralLatch(mv.x);   // every frame, so a quick release between steps is seen
+            if (_rig.AnyMoving || _moveCooldown > 0f) return;
             if (mv.sqrMagnitude < minMoveInput * minMoveInput) return;
 
             // Post-slide dormant hang: the first move input wakes the rig and goes STRAIGHT into
             // traversal — no pre-attach. Each hand leaves the animation only when IT steps (per-limb
             // lazy attach in TryStepHand/TryStepHandArc), moving directly from its animated position
             // to its own traversal hold.
-            if (_handsPending) WakeRigForTraversal();
+            if (_phase == Phase.Dormant) WakeRigForTraversal();
 
             // Free hang = brachiation: turn to face the input first, then traverse (separate model).
             if (_freeHang) { HandleFreeHangTraversal(mv); return; }
 
-            // Camera-relative input mapped onto the surface tangent plane: x = screen-right projected
-            // onto the surface, y = up the surface. Falls back gracefully on near-horizontal surfaces.
+            // Input on the surface's tangent plane: y = up the surface, x = along it.
             Vector3 avgOut = AvgOutward();
-            if (_cam == null && Camera.main != null) _cam = Camera.main.transform;
-
-            // On a trunk, "up" follows the trunk axis (toward the tip) rather than world up.
-            Vector3 upRef = (alignTorsoToTrunkAxis && IsTrunk) ? TrunkUp() : Vector3.up;
-            Vector3 camRight = _cam != null ? _cam.right : transform.right;
-            Vector3 xDir = Vector3.ProjectOnPlane(camRight, avgOut);
+            Vector3 upRef = (alignTorsoToTrunkAxis && IsTrunk) ? TrunkUp() : Vector3.up;   // trunks: toward the tip
+            Vector3 xDir = LateralDir(avgOut, upRef);
             Vector3 yDir = Vector3.ProjectOnPlane(upRef, avgOut);
-            if (xDir.sqrMagnitude < 1e-4f) xDir = transform.right;
             if (yDir.sqrMagnitude < 1e-4f) yDir = Vector3.Cross(avgOut, xDir);
             Vector3 traverseDir = xDir.normalized * mv.x + yDir.normalized * mv.y;
             if (traverseDir.sqrMagnitude < 1e-4f) return;
@@ -55,101 +49,95 @@ namespace Game.Climbing
             // other hand). If it's blocked — anti-cross, caught up, or no reachable hold — try the
             // OTHER hand instead. That turns the deadlock (trailing hand caught up to the lead but
             // can't cross, so the lead never gets its turn) into a natural shuffle gait.
-            bool primaryRight = Vector3.Dot(rhPos - lhPos, traverseDir) <= 0f;
-            if (TryStepHand(primaryRight, rhPos, lhPos, traverseDir, avgOut) ||
-                TryStepHand(!primaryRight, rhPos, lhPos, traverseDir, avgOut))
+            // Level hands take turns (otherwise the right one would always lead).
+            float lead = Vector3.Dot(rhPos - lhPos, traverseDir);
+            bool primaryRight = Mathf.Abs(lead) < 0.05f ? !_lastStepRight : lead < 0f;
+            if (TryStepHand(primaryRight, rhPos, lhPos, traverseDir) ||
+                TryStepHand(!primaryRight, rhPos, lhPos, traverseDir))
                 StartBracedTurn();   // begin the per-step rotation tween toward the new facing
             else
-            {
-                if (logClimbEvents) DiagTraversal(primaryRight, rhPos, lhPos, traverseDir, avgOut);   // TEMP
-                _moveCooldown = traverseRetryInterval;   // stuck — don't rescan every hold every frame
-            }
+                _moveCooldown = traverseRetryInterval;   // stuck — don't search again every frame
         }
 
-        // --- TEMP DIAGNOSTIC (remove once the kit-bash seam issue is resolved) ---
-        // When a braced step fails, tally WHY every hold was rejected for the trailing hand, and report the
-        // best facing dot among holds that are otherwise reachable — so we can see if facingCoherence (the
-        // same-face filter) is what's blocking the cross onto an intersecting piece, vs reach/progress.
-        private void DiagTraversal(bool moveRight, Vector3 rhPos, Vector3 lhPos, Vector3 traverseDir, Vector3 climberOut)
+        /// <summary>
+        /// Decides which way "stick right" goes along the wall, ONCE per push of the stick: whichever
+        /// wall direction looks right on screen at that moment. It then stays put until the stick is
+        /// released or reversed — re-reading the camera every step flipped the direction as soon as the
+        /// climber turned an inner corner and the wall ran along the view.
+        /// </summary>
+        private void UpdateLateralLatch(float x)
         {
-            var s = _currentSurface;
-            if (s == null || !s.HoldsReady) { Debug.Log("[ClimbDiag] stuck — no ready surface."); return; }
+            float side = Mathf.Abs(x) < 0.15f ? 0f : Mathf.Sign(x);
+            if (side == _latchedStick) return;
+            _latchedStick = side;
+            _lateralSign = 0f;   // resolved on the next step, against the wall faced then
+        }
 
-            Vector3 fromPos = moveRight ? rhPos : lhPos;
-            Vector3 otherPos = moveRight ? lhPos : rhPos;
-            Vector3 bodyRight = transform.right;
-            float sideSign = moveRight ? 1f : -1f;
-            bool closeGap = Vector3.Distance(rhPos, lhPos) > maxHandSeparation;
-            float minProgress = closeGap ? -1f : progressDot;
+        /// <summary>"Right" along the surface for the current stick push (unsigned length).</summary>
+        private Vector3 LateralDir(Vector3 avgOut, Vector3 upRef)
+        {
+            if (_cam == null && Camera.main != null) _cam = Camera.main.transform;
+            Vector3 camRight = _cam != null ? _cam.right : transform.right;
 
-            Transform st = s.transform;
-            var holds = s.Holds;
-            float minSqr = minStepDistance * minStepDistance, maxSqr = maxStepReach * maxStepReach;
-            float clearSqr = handClearance * handClearance, maxSepSqr = maxHandSeparation * maxHandSeparation;
-            int outReach = 0, tooClose = 0, farOther = 0, tooCloseOther = 0, crossed = 0, noProg = 0, wrongFace = 0, ok = 0;
-            float bestFaceDot = -2f;   // best facing dot among holds that pass everything EXCEPT the face filter
-
-            for (int i = 0; i < holds.Count; i++)
+            // Trunks keep the plain screen mapping: on a leaning limb "right" may well be along the trunk.
+            if (IsTrunk)
             {
-                Vector3 wp = st.TransformPoint(holds[i].LocalPosition);
-                Vector3 fromDelta = wp - fromPos;
-                float fromSqr = fromDelta.sqrMagnitude;
-                if (fromSqr < minSqr) { tooClose++; continue; }
-                if (fromSqr > maxSqr) { outReach++; continue; }
-                Vector3 toOther = wp - otherPos;
-                float otherSqr = toOther.sqrMagnitude;
-                if (otherSqr < clearSqr) { tooCloseOther++; continue; }
-                if (otherSqr > maxSepSqr) { farOther++; continue; }
-                if (Vector3.Dot(toOther, bodyRight) * sideSign < -crossMargin) { crossed++; continue; }
-                if (Vector3.Dot(fromDelta.normalized, traverseDir) < minProgress) { noProg++; continue; }
-                float fdot = Vector3.Dot((st.rotation * holds[i].LocalRotation) * Vector3.forward, climberOut);
-                if (fdot > bestFaceDot) bestFaceDot = fdot;
-                if (fdot < facingCoherence) { wrongFace++; continue; }
-                ok++;
+                Vector3 onTrunk = Vector3.ProjectOnPlane(camRight, avgOut);
+                return onTrunk.sqrMagnitude < 1e-4f ? transform.right : onTrunk;
             }
 
-            Debug.Log($"[ClimbDiag] Braced step STUCK ({(moveRight ? "R" : "L")} hand, closeGap={closeGap}). Rejected: " +
-                      $"outOfReach={outReach}, tooClose={tooClose}, tooCloseToOther={tooCloseOther}, farFromOther={farOther}, " +
-                      $"crossed={crossed}, noProgress={noProg}, wrongFace(<{facingCoherence})={wrongFace}, ACCEPTED={ok}. " +
-                      $"Best facing dot among reachable = {(bestFaceDot > -2f ? bestFaceDot.ToString("0.00") : "none in reach")} " +
-                      $"(need ≥ {facingCoherence}). If wrongFace is high and best dot < {facingCoherence}, the same-face filter is the blocker.");
+            Vector3 wallRight = Vector3.Cross(upRef, -avgOut);
+            if (wallRight.sqrMagnitude < 1e-4f) wallRight = transform.right;
+            if (_lateralSign == 0f) _lateralSign = Vector3.Dot(camRight, wallRight) >= 0f ? 1f : -1f;
+            return wallRight * _lateralSign;
         }
-        // --- END DIAGNOSTIC ---
 
         /// <summary>
         /// Attempts to step one hand to a new hold for the current input direction. Handles the
         /// close-the-gap (over-extended) case. Returns true if a hold was found and the move started.
         /// </summary>
-        private bool TryStepHand(bool moveRight, Vector3 rhPos, Vector3 lhPos, Vector3 traverseDir, Vector3 avgOut)
+        private bool TryStepHand(bool moveRight, Vector3 rhPos, Vector3 lhPos, Vector3 traverseDir)
         {
-            Vector3 fromPos = moveRight ? rhPos : lhPos;
-            Vector3 otherPos = moveRight ? lhPos : rhPos;
-            Vector3 bodyRight = transform.right;
-            float sideSign = moveRight ? 1f : -1f;
-
-            // Over-extended → close the gap toward the other hand (drop the forward-progress
-            // requirement); otherwise leapfrog forward by traverseStep.
-            float separation = Vector3.Distance(rhPos, lhPos);
-            bool closeGap = separation > maxHandSeparation;
-            Vector3 ideal = closeGap ? otherPos : fromPos + traverseDir * traverseStep;
-            float minProgress = closeGap ? -1f : progressDot;
-
-            if (!FindReachableHold(_currentSurface, ideal, fromPos, otherPos, traverseDir, avgOut,
-                                   bodyRight, sideSign, minProgress, out Vector3 tp, out Quaternion tr))
-                return false;
+            StepPlan plan = PlanStep(moveRight, rhPos, lhPos, traverseDir);
+            UpdateLanes(traverseDir);
+            int hold = FindStepHold(plan, moveRight);
+            if (hold < 0) return false;
 
             // Grip roll against the hold this hand is about to RELEASE (risk paint, Free surfaces only).
             // A failed roll aborts the step — the slip owns the frame (return true: the step "happened").
-            if (TrySlipOnStep(moveRight, fromPos)) return true;
+            if (TrySlipOnStep(moveRight)) return true;
 
-            ClimbEffector hand = moveRight ? ClimbEffector.RightHand : ClimbEffector.LeftHand;
-            AttachHandIfLoose(moveRight, hand);          // per-limb lazy attach: depart from the LIVE animated hand
-            _rig.SetPoseTarget(hand, tp, tr, traverseMoveDuration);
-            if (moveRight) { _rhOutward = tr * Vector3.forward; _rhUp = tr * Vector3.up; }
-            else { _lhOutward = tr * Vector3.forward; _lhUp = tr * Vector3.up; }
+            Vector3 target = _currentSurface.Grid.WorldPosition(hold);
+            RecordStep(moveRight, target - plan.From, Vector3.Cross(plan.Normal, plan.Dir));
+            StartHandMove(moveRight, hold);
+            return true;
+        }
+
+        private StepPlan PlanStep(bool moveRight, Vector3 rhPos, Vector3 lhPos, Vector3 traverseDir) => new StepPlan
+        {
+            From = moveRight ? rhPos : lhPos,
+            Other = moveRight ? lhPos : rhPos,
+            FromNormal = moveRight ? _rhNormal : _lhNormal,
+            Dir = traverseDir,
+            Grip = AvgOutward(),
+            Normal = AvgSurfaceNormal(),
+            BodyRight = transform.right,
+            Side = moveRight ? 1f : -1f,
+            // Over-extended → bring the trailing hand toward the other one instead of reaching further.
+            CloseGap = Vector3.Distance(rhPos, lhPos) > maxHandSeparation
+        };
+
+        /// <summary>Sends a hand to a hold: shared tail of every step.</summary>
+        private void StartHandMove(bool right, int hold)
+        {
+            ClimbEffector hand = right ? ClimbEffector.RightHand : ClimbEffector.LeftHand;
+            HoldSpatialGrid grid = _currentSurface.Grid;
+            Quaternion rot = grid.WorldRotation(hold);
+            AttachHandIfLoose(right, hand);              // per-limb lazy attach: depart from the LIVE animated hand
+            _rig.SetPoseTarget(hand, grid.WorldPosition(hold), rot, traverseMoveDuration);
+            SetHandHold(right, hold, rot);
             _moveCooldown = moveInterval;
             ReleaseAttachOffset(traverseMoveDuration);   // first step after a slide attach un-pins the body
-            return true;
         }
 
         /// <summary>Per-limb lazy attach (post-slide): a hand that hasn't touched a hold yet still
@@ -205,8 +193,8 @@ namespace Game.Climbing
                 Vector3 rhPos = _rig.GetCurrentPosition(ClimbEffector.RightHand);
                 Vector3 lhPos = _rig.GetCurrentPosition(ClimbEffector.LeftHand);
                 bool primaryRight = Vector3.Dot(rhPos - lhPos, wish) <= 0f;
-                if (!TryStepHand(primaryRight, rhPos, lhPos, wish, AvgOutward()) &&
-                    !TryStepHand(!primaryRight, rhPos, lhPos, wish, AvgOutward()))
+                if (!TryStepHand(primaryRight, rhPos, lhPos, wish) &&
+                    !TryStepHand(!primaryRight, rhPos, lhPos, wish))
                     _moveCooldown = traverseRetryInterval;   // stuck — pause the search
             }
         }
@@ -223,145 +211,15 @@ namespace Game.Climbing
             Vector3 pivot = _rig.GetCurrentPosition(pivotE);
             Vector3 ideal = pivot + Quaternion.AngleAxis(stepDeg, Vector3.up) * (fromPos - pivot);
 
-            if (!FindFreeHangHold(ideal, fromPos, pivot, out Vector3 tp, out Quaternion tr))
-                return false;
+            int hold = FindArcHold(ideal, fromPos, pivot);
+            if (hold < 0) return false;
 
             // Grip roll on the released hold (free hang has no wall below — a failed roll falls outright).
-            if (TrySlipOnStep(moveRight, fromPos)) return true;
+            if (TrySlipOnStep(moveRight)) return true;
 
-            AttachHandIfLoose(moveRight, hand);          // per-limb lazy attach: depart from the LIVE animated hand
-            _rig.SetPoseTarget(hand, tp, tr, traverseMoveDuration);
-            if (moveRight) { _rhOutward = tr * Vector3.forward; _rhUp = tr * Vector3.up; }
-            else { _lhOutward = tr * Vector3.forward; _lhUp = tr * Vector3.up; }
-            _moveCooldown = moveInterval;
-            ReleaseAttachOffset(traverseMoveDuration);   // first step after a slide attach un-pins the body
+            StartHandMove(moveRight, hold);
+            _lastStepRight = moveRight;
             return true;
-        }
-
-        /// <summary>
-        /// Nearest hold to <paramref name="ideal"/> for a free-hang hand step: within the reach band of
-        /// the moving hand, clear of and within max separation of the pivot hand, on the same face. No
-        /// anti-cross / progress filters (the body is turning, not leapfrogging a fixed direction).
-        /// </summary>
-        private bool FindFreeHangHold(Vector3 ideal, Vector3 fromPos, Vector3 pivotPos, out Vector3 pos, out Quaternion rot)
-        {
-            pos = Vector3.zero;
-            rot = Quaternion.identity;
-            var s = _currentSurface;
-            if (s == null || !s.HoldsReady) return false;
-
-            Transform st = s.transform;
-            var holds = s.Holds;
-            float minSqr = minStepDistance * minStepDistance;
-            float maxSqr = maxStepReach * maxStepReach;
-            float clearSqr = handClearance * handClearance;
-            float maxSepSqr = maxHandSeparation * maxHandSeparation;
-            Vector3 climberOut = AvgOutward();
-            float best = float.MaxValue;
-            bool found = false;
-
-            for (int i = 0; i < holds.Count; i++)
-            {
-                Vector3 wp = st.TransformPoint(holds[i].LocalPosition);
-
-                float fromSqr = (wp - fromPos).sqrMagnitude;
-                if (fromSqr < minSqr || fromSqr > maxSqr) continue;            // reach band of the moving hand
-
-                float pivSqr = (wp - pivotPos).sqrMagnitude;
-                if (pivSqr < clearSqr || pivSqr > maxSepSqr) continue;         // clear of + within reach of the pivot hand
-
-                if (_reachConstraint != null && !_reachConstraint(s, i)) continue;   // external range cap (rope)
-
-                Quaternion wr = st.rotation * holds[i].LocalRotation;
-                if (Vector3.Dot(wr * Vector3.forward, climberOut) < facingCoherence) continue;   // same face
-
-                float d = (wp - ideal).sqrMagnitude;
-                if (d < best) { best = d; pos = wp; rot = wr; found = true; }
-            }
-            return found;
-        }
-
-        /// <summary>
-        /// Best next hold for a traversing hand: within the reach band of the moving hand, clear of the
-        /// other hand, lying along the input direction (progress, no back-and-forth), and on the same
-        /// face as the climber (outward normal coherent — stops it grabbing the far side of a trunk).
-        /// Among those, nearest to the ideal step point.
-        /// </summary>
-        private bool FindReachableHold(ClimbableSurface s, Vector3 ideal, Vector3 fromPos, Vector3 otherPos,
-                                       Vector3 traverseDir, Vector3 climberOut, Vector3 bodyRight, float sideSign,
-                                       float minProgress, out Vector3 pos, out Quaternion rot)
-        {
-            pos = Vector3.zero;
-            rot = Quaternion.identity;
-            if (s == null || !s.HoldsReady) return false;
-
-            Transform st = s.transform;
-            var holds = s.Holds;
-            float minSqr = minStepDistance * minStepDistance;
-            float maxSqr = maxStepReach * maxStepReach;
-            float clearSqr = handClearance * handClearance;
-            float maxSepSqr = maxHandSeparation * maxHandSeparation;
-            float best = float.MaxValue;
-            bool found = false;
-
-            for (int i = 0; i < holds.Count; i++)
-            {
-                Vector3 wp = st.TransformPoint(holds[i].LocalPosition);
-
-                Vector3 fromDelta = wp - fromPos;
-                float fromSqr = fromDelta.sqrMagnitude;
-                if (fromSqr < minSqr || fromSqr > maxSqr) continue;                    // reach band
-
-                Vector3 toOther = wp - otherPos;
-                float otherSqr = toOther.sqrMagnitude;
-                if (otherSqr < clearSqr) continue;                                     // clear of other hand
-                if (otherSqr > maxSepSqr) continue;                                    // cap hand separation
-                if (Vector3.Dot(toOther, bodyRight) * sideSign < -crossMargin) continue; // keep hands ~uncrossed (small slack)
-                if (Vector3.Dot(fromDelta.normalized, traverseDir) < minProgress) continue; // progress in input dir
-
-                if (_reachConstraint != null && !_reachConstraint(s, i)) continue;         // external range cap (rope)
-
-                Quaternion wr = st.rotation * holds[i].LocalRotation;
-                Vector3 outward = wr * Vector3.forward;
-                if (Vector3.Dot(outward, climberOut) < facingCoherence) continue;      // stay on the same face
-
-                float d = (wp - ideal).sqrMagnitude;
-                if (d < best)
-                {
-                    best = d;
-                    pos = wp;
-                    rot = wr;
-                    found = true;
-                }
-            }
-            return found;
-        }
-
-        /// <summary>Nearest hold on a surface to <paramref name="target"/>, excluding one near <paramref name="exclude"/>.</summary>
-        private bool FindHoldNear(ClimbableSurface s, Vector3 target, Vector3 exclude, out Vector3 pos, out Quaternion rot)
-        {
-            pos = Vector3.zero;
-            rot = Quaternion.identity;
-            if (s == null || !s.HoldsReady) return false;
-
-            Transform st = s.transform;
-            var holds = s.Holds;
-            float best = float.MaxValue;
-            bool found = false;
-            for (int i = 0; i < holds.Count; i++)
-            {
-                Vector3 wp = st.TransformPoint(holds[i].LocalPosition);
-                if ((wp - exclude).sqrMagnitude < 0.04f) continue;   // skip the same hold (~0.2 m)
-                float d = (wp - target).sqrMagnitude;
-                if (d < best)
-                {
-                    best = d;
-                    pos = wp;
-                    rot = st.rotation * holds[i].LocalRotation;
-                    found = true;
-                }
-            }
-            return found;
         }
     }
 }
